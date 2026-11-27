@@ -235,9 +235,6 @@ def canonical_lookups(orders, aliases, fields, typed):
 
 
 def clean_column(series, name, normalize, lookup, missing, stats):
-    if not normalize and not lookup and not missing:
-        return series.str.strip()
-
     # Normalize each distinct spelling once, weighting audit counts by its frequency.
     codes, distinct = pd.factorize(series, sort=False)
     frequencies = np.bincount(codes).tolist()
@@ -286,21 +283,26 @@ def clean_file(source, destination, *, encoding=None, delimiter=None, profile="a
         raise ValueError("В CSV отсутствуют столбцы с именем или значениями")
 
     lookups = canonical_lookups(orders, {} if aliases is None else aliases, fields, dates | numbers)
-    columns = {}
+    columns = []
     for index, name in zip(indices, fields):
         normalize = normalize_date if name in dates else normalize_number if name in numbers else None
         missing = markers | (ORDER_NULLS if orders and name in ORDER_FIELDS else set())
-        source_values = pd.Series([row[index] for row in raw_rows], dtype=object)
-        columns[name] = clean_column(source_values, name, normalize, lookups.get(name), missing, stats)
+        lookup = lookups.get(name)
+        if normalize or lookup or missing:
+            source_values = pd.Series([row[index] for row in raw_rows], dtype=object)
+            values = clean_column(source_values, name, normalize, lookup, missing, stats)
+        else:
+            values = [row[index].strip() for row in raw_rows]
+        columns.append(values)
     del raw_rows
-    frame = pd.DataFrame(columns, dtype=object)
-
-    blank = frame.eq("").all(axis=1)
+    records = pd.Series(list(zip(*columns)), dtype=object)
+    del columns
+    blank = records.isin([("",) * len(fields)])
     stats["blank"] = int(blank.sum())
-    frame = frame.loc[~blank]
-    duplicate = frame.duplicated()
+    records = records.loc[~blank]
+    duplicate = records.duplicated()
     stats["duplicate"] = int(duplicate.sum())
-    clean_rows = list(frame.loc[~duplicate].itertuples(index=False, name=None))
+    clean_rows = records.loc[~duplicate].tolist()
 
     with destination.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream, lineterminator="\r\n")
