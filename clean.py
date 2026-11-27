@@ -296,7 +296,8 @@ def process_file(source, *, encoding=None, delimiter=None, profile="auto",
     preset_fields = preset_dates | preset_numbers | canonical.keys() | set(rules.get("text", ()))
     preset_nulls = set(rules.get("nulls", ()))
     unnamed_markers = {"", *rules.get("unnamed_markers", ())}
-    markers = {value.strip().casefold() for value in nulls if value.strip()}
+    markers = {"n/a"}
+    markers.update(value.strip().casefold() for value in nulls if value.strip())
     stats = Counter(input=len(raw_rows))
     indices = prepare_columns(header, raw_rows, unnamed_markers, stats)
     fields = [header[index] for index in indices]
@@ -328,9 +329,15 @@ def process_file(source, *, encoding=None, delimiter=None, profile="auto",
         missing = markers | (preset_nulls if name in preset_fields else set())
         lookup = lookups.get(name)
         values = [row[index] for row in raw_rows]
-        if normalize or lookup or missing:
+        if normalize or lookup:
             values = clean_column(pd.Series(values, dtype=object), name, normalize, lookup, missing,
                                   stats, not blank_invalid or name in inferred)
+        else:
+            cleaned = ["" if value.casefold() in missing else value for value in values]
+            replaced = cleaned.count("") - values.count("")
+            if replaced:
+                stats[f"Пропуски · {name}"] += replaced
+            values = cleaned
         columns.append(values)
     clean_rows = []
     seen = set()

@@ -158,11 +158,22 @@ class CleanCSVTests(unittest.TestCase):
 
     def test_marked_nulls_do_not_bias_auto_inference(self):
         self.source.write_text("price\n2.50\n3.50\nN/A\n")
-        _, rows, *_ = clean_file(self.source, self.result, nulls=["N/A"])
+        _, rows, *_ = clean_file(self.source, self.result)
         self.assertEqual(rows, [("2.5",), ("3.5",)])
         again = self.result.with_name("again.csv")
-        clean_file(self.result, again, nulls=["N/A"])
+        clean_file(self.result, again)
         self.assertEqual(self.result.read_bytes(), again.read_bytes())
+
+    def test_default_na_marker_for_unrecognized_columns(self):
+        self.source.write_text("id;price;note\n1; N/a ;N/A\n2;pending;before N/A\n3;n/a;missing\n")
+        for profile in ("auto", "generic", "orders"):
+            with self.subTest(profile=profile):
+                _, rows, counts, *_ = clean_file(
+                    self.source, self.result, profile=profile, nulls=["missing"], overwrite=True,
+                )
+                self.assertEqual(rows, [("1", "", ""), ("2", "pending", "before N/A"), ("3", "", "")])
+                self.assertEqual(counts["Пропуски · price"], 2)
+                self.assertEqual(counts["Пропуски · note"], 2)
 
     def test_partial_write_leaves_existing_csv_intact(self):
         self.source.write_text("name\nnew\n")
