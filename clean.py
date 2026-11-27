@@ -389,7 +389,8 @@ def main():
         source = select_source(args.source, BASE / "dirty_csv")
     except (OSError, ValueError) as error:
         parser.error(str(error))
-    destination = args.destination or BASE / "clean_csv" / source.name
+    output_name = re.sub(r"^dirty_", "clean_", source.name, count=1, flags=re.IGNORECASE)
+    destination = args.destination or BASE / "clean_csv" / output_name
     log = args.log
     for output in (destination, log, args.chart):
         if output and output.resolve().is_relative_to((BASE / "dirty_csv").resolve()):

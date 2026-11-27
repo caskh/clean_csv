@@ -89,17 +89,17 @@ class CleanCSVTests(unittest.TestCase):
         directory = root / "dirty_csv"
         directory.mkdir()
         (directory / "broken.csv").write_text("col\ntoo,many,fields\n")
-        selected = directory / "visits.CSV"
+        selected = directory / "dirty_visits.CSV"
         selected.write_text("visit_id;visit_date;wait_minutes\n007;18/09/2026;3,5\n")
         with patch("clean.BASE", root), patch("sys.argv", ["clean.py"]), \
              patch("builtins.input", return_value="2"), redirect_stdout(StringIO()):
             main()
-        self.assertEqual(list((root / "clean_csv").iterdir()), [root / "clean_csv" / selected.name])
-        self.assertEqual((root / "clean_csv" / selected.name).read_text(),
+        self.assertEqual(list((root / "clean_csv").iterdir()), [root / "clean_csv" / "clean_visits.CSV"])
+        self.assertEqual((root / "clean_csv" / "clean_visits.CSV").read_text(),
                          "visit_id,visit_date,wait_minutes\n007,2026-09-18,3.5\n")
         self.assertEqual(select_source(Path(selected.name), directory), selected)
         with self.assertRaises(ValueError):
-            select_source(root / "clean_csv" / selected.name, directory)
+            select_source(root / "clean_csv" / "clean_visits.CSV", directory)
 
     def test_auto_inference_keeps_unrecognized_values_and_timestamp_precision(self):
         self.source.write_text("id,price,posted_on\n" + "".join(
