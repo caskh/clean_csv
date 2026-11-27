@@ -27,7 +27,6 @@ def ledger_row(i):
 
 def benchmark(root, name, fields, make_row, size, encoding, delimiter, options):
     source = root / f"{name}.csv"
-    output = root / f"{name}_clean.csv"
     expected = []
     with source.open("w", encoding=encoding, newline="") as stream:
         writer = csv.writer(stream, delimiter=delimiter)
@@ -42,7 +41,8 @@ def benchmark(root, name, fields, make_row, size, encoding, delimiter, options):
                 writer.writerow([""] * len(fields))
 
     timings = []
-    for _ in range(3):
+    for run in range(3):
+        output = root / f"{name}_clean_{run}.csv"
         start = perf_counter()
         header, rows, stats, _, _ = clean_file(source, output, **options)
         timings.append(perf_counter() - start)
