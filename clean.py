@@ -13,6 +13,10 @@ from datetime import date, datetime
 from pathlib import Path
 from time import perf_counter
 
+import numpy as np
+import pandas as pd
+
+
 BASE = Path(__file__).resolve().parent
 ORDER_FIELDS = {"Дата", "Клиент", "Город", "Сумма", "Кол-во", "Статус", "Менеджер", "Комментарий"}
 ORDER_CANON = {
@@ -71,7 +75,7 @@ def read_text(source, encoding):
                 continue
             words = CYRILLIC_WORD.findall(head)
             cyrillic = sum(map(len, words))
-            boxes = sum("\u2500" <= char <= "\u259f" for char in head)
+            boxes = len(re.findall(r"[\u2500-\u259f]", head))
             mixed_case = sum(
                 len(word) for word in words
                 if not (word.islower() or word.isupper() or word.istitle())
@@ -132,7 +136,9 @@ def load(source, encoding=None, delimiter=None):
             raise ValueError(
                 f"Строка {reader.line_num}: получено {len(row)} полей при {len(header)} столбцах"
             )
-        rows.append(row + [""] * (len(header) - len(row)))
+        if len(row) < len(header):
+            row.extend([""] * (len(header) - len(row)))
+        rows.append(row)
     return header, rows, encoding, delimiter
 
 
@@ -228,6 +234,38 @@ def canonical_lookups(orders, aliases, fields, typed):
     return lookups
 
 
+def clean_column(series, name, normalize, lookup, missing, stats):
+    if not normalize and not lookup and not missing:
+        return series.str.strip()
+
+    # Normalize each distinct spelling once, weighting audit counts by its frequency.
+    codes, distinct = pd.factorize(series, sort=False)
+    frequencies = np.bincount(codes).tolist()
+    replacements = []
+    for original, count in zip(distinct, frequencies):
+        value = original.strip()
+        if value and value.casefold() in missing:
+            stats[f"Пропуски · {name}"] += count
+            value = ""
+        elif value:
+            if normalize:
+                fixed = normalize(value)
+                if fixed != value:
+                    label = "Формат" if fixed else "Нераспознанные значения"
+                    stats[f"{label} · {name}"] += count
+                value = fixed
+            elif lookup:
+                fixed = lookup.get(canon_key(value), value)
+                if fixed != value:
+                    stats[f"Справочник · {name}"] += count
+                value = fixed
+            if value and value.casefold() in missing:
+                stats[f"Пропуски · {name}"] += count
+                value = ""
+        replacements.append(value)
+    return np.asarray(replacements, dtype=object)[codes]
+
+
 def clean_file(source, destination, *, encoding=None, delimiter=None, profile="auto",
                dates=(), numbers=(), nulls=(), aliases=None):
     header, raw_rows, encoding, delimiter = load(source, encoding, delimiter)
@@ -248,43 +286,21 @@ def clean_file(source, destination, *, encoding=None, delimiter=None, profile="a
         raise ValueError("В CSV отсутствуют столбцы с именем или значениями")
 
     lookups = canonical_lookups(orders, {} if aliases is None else aliases, fields, dates | numbers)
-    rules = [
-        (index, name, normalize_date if name in dates else normalize_number if name in numbers else None,
-         lookups.get(name), markers | (ORDER_NULLS if orders and name in ORDER_FIELDS else set()))
-        for index, name in zip(indices, fields)
-    ]
-    seen = set()
-    clean_rows = []
-    for raw in raw_rows:
-        values = []
-        for index, name, normalize, lookup, missing in rules:
-            value = raw[index].strip()
-            if missing and value.casefold() in missing:
-                stats[f"Пропуски · {name}"] += 1
-                value = ""
-            if value and normalize:
-                parsed = normalize(value)
-                if parsed != value:
-                    label = "Формат" if parsed else "Нераспознанные значения"
-                    stats[f"{label} · {name}"] += 1
-                value = parsed
-            elif value and lookup:
-                canonical = lookup.get(canon_key(value), value)
-                if canonical != value:
-                    stats[f"Справочник · {name}"] += 1
-                value = canonical
-            if missing and value and value.casefold() in missing:
-                stats[f"Пропуски · {name}"] += 1
-                value = ""
-            values.append(value)
-        record = tuple(values)
-        if not any(record):
-            stats["blank"] += 1
-        elif record in seen:
-            stats["duplicate"] += 1
-        else:
-            seen.add(record)
-            clean_rows.append(record)
+    columns = {}
+    for index, name in zip(indices, fields):
+        normalize = normalize_date if name in dates else normalize_number if name in numbers else None
+        missing = markers | (ORDER_NULLS if orders and name in ORDER_FIELDS else set())
+        source_values = pd.Series([row[index] for row in raw_rows], dtype=object)
+        columns[name] = clean_column(source_values, name, normalize, lookups.get(name), missing, stats)
+    del raw_rows
+    frame = pd.DataFrame(columns, dtype=object)
+
+    blank = frame.eq("").all(axis=1)
+    stats["blank"] = int(blank.sum())
+    frame = frame.loc[~blank]
+    duplicate = frame.duplicated()
+    stats["duplicate"] = int(duplicate.sum())
+    clean_rows = list(frame.loc[~duplicate].itertuples(index=False, name=None))
 
     with destination.open("w", encoding="utf-8", newline="") as stream:
         writer = csv.writer(stream, lineterminator="\r\n")

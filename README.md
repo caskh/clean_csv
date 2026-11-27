@@ -1,6 +1,16 @@
 # clean_csv
 
-Скрипт очищает CSV с произвольным набором столбцов. Нужен Python 3.10 или новее. Для построения графика дополнительно нужен Matplotlib.
+**Русский**
+
+`clean_csv` — утилита командной строки на Python и pandas для очистки CSV-файлов. Она определяет кодировку и разделитель, убирает пробелы по краям значений, удаляет пустые строки и полные дубли. Можно указать столбцы с датами и числами, задать обозначения пропусков и исправить известные опечатки по словарю. Утилита сохраняет результат в UTF-8 и по запросу создаёт отчёт об очистке и один график с тремя наблюдениями по данным.
+
+**English**
+
+`clean_csv` is a Python command-line tool that uses pandas to clean CSV files. It detects the file encoding and delimiter, trims whitespace, and removes empty rows and exact duplicates. You can specify date and numeric columns, define missing-value markers, and supply a dictionary to correct known typos. The tool saves the cleaned CSV in UTF-8 and can also generate a cleaning report and a single chart with three observations about the data.
+
+## Запуск
+
+Нужен Python 3.10 или новее и pandas. Установите зависимости командой `python -m pip install -r requirements.txt`. Для построения графика дополнительно нужен Matplotlib.
 
 ```bash
 python clean.py input.csv output.csv
