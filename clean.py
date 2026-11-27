@@ -18,22 +18,7 @@ import pandas as pd
 
 
 BASE = Path(__file__).resolve().parent
-ORDER_FIELDS = {"Дата", "Клиент", "Город", "Сумма", "Кол-во", "Статус", "Менеджер", "Комментарий"}
-ORDER_CANON = {
-    "Клиент": (
-        'ООО "Ромашка"', 'ЗАО "Север"', 'ИП Иванов А.А.', 'ООО "Сигма"', 'ООО "Мираж"',
-        'ООО "ТехноСервис"', 'ООО "Альфа-Трейд"', 'ООО "ЛУЧ"', 'АО "Гранит"',
-        'ООО "Вектор"', 'Петров П.П.',
-    ),
-    "Город": (
-        "Москва", "Санкт-Петербург", "Ростов-на-Дону", "Казань", "Екатеринбург",
-        "Новосибирск", "Нижний Новгород", "Краснодар", "Самара",
-    ),
-    "Статус": ("Оплачен", "Отменён", "В работе", "Ожидает"),
-    "Менеджер": ("Сидоров", "Сидорова", "Волков", "Смирнова", "Кузнецов", "Петров"),
-}
 HOMOGLYPHS = str.maketrans("aeopcyxkmthb", "аеорсухкмтнв")
-ORDER_NULLS = {"-", "—", "–", "n/a", "na", "nan", "none", "null", "не указан", "не указана", "не указано"}
 MONTHS = {
     name: index
     for names in (
@@ -190,14 +175,13 @@ def normalize_number(value):
     return "-" + number if sign == "-" and number != "0" else number
 
 
-def prepare_columns(header, raw_rows, orders, stats):
+def prepare_columns(header, raw_rows, unnamed_markers, stats):
     indices = []
     used_names = set(header)
     for index, name in enumerate(header):
         if not name:
             values = {row[index].strip() for row in raw_rows}
-            ignored = {"", "лишняя колонка"} if orders else {""}
-            if values <= ignored:
+            if values <= unnamed_markers:
                 stats["unnamed_removed"] += 1
                 continue
             name = f"column_{index + 1}"
@@ -209,11 +193,11 @@ def prepare_columns(header, raw_rows, orders, stats):
     return indices
 
 
-def canonical_lookups(orders, aliases, fields, typed):
+def canonical_lookups(defaults, aliases, fields, typed):
     lookups = {
         name: {canon_key(value): value for value in values}
-        for name, values in ORDER_CANON.items() if name not in typed
-    } if orders else {}
+        for name, values in defaults.items() if name not in typed
+    }
     if not isinstance(aliases, dict):
         raise ValueError("Справочник должен быть JSON-объектом со столбцами")
     for name, mapping in aliases.items():
@@ -234,7 +218,7 @@ def canonical_lookups(orders, aliases, fields, typed):
     return lookups
 
 
-def clean_column(series, name, normalize, lookup, missing, stats):
+def clean_column(series, name, normalize, lookup, missing, stats, keep_invalid=False):
     # Normalize each distinct spelling once, weighting audit counts by its frequency.
     codes, distinct = pd.factorize(series, sort=False)
     frequencies = np.bincount(codes).tolist()
@@ -250,7 +234,8 @@ def clean_column(series, name, normalize, lookup, missing, stats):
                 if fixed != value:
                     label = "Формат" if fixed else "Нераспознанные значения"
                     stats[f"{label} · {name}"] += count
-                value = fixed
+                if fixed or not keep_invalid:
+                    value = fixed
             elif lookup:
                 fixed = lookup.get(canon_key(value), value)
                 if fixed != value:
@@ -263,34 +248,82 @@ def clean_column(series, name, normalize, lookup, missing, stats):
     return np.asarray(replacements, dtype=object)[codes]
 
 
+def infer_columns(header, rows, configured):
+    """Infer common date and measurement fields only when the values support the name."""
+    dates, numbers = set(), set()
+    for index, name in enumerate(header):
+        words = set(re.findall(r"[^\W_]+", name.casefold()))
+        if name in configured or words & {"id", "code", "код", "sku", "zip"}:
+            continue
+        date_hint = bool(words & {"date", "дата"}) or name.casefold().endswith("_on")
+        number_hint = bool(words & {
+            "amount", "total", "price", "quantity", "count", "units", "minutes", "hours",
+            "days", "nights", "pct", "percent", "сумма", "цена", "количество",
+        })
+        if not date_hint and not number_hint:
+            continue
+        values = Counter(row[index].strip() for row in rows)
+        values.pop("", None)
+        if not values:
+            continue
+        total = sum(values.values())
+        if date_hint:
+            # Timestamp columns must keep the time component.
+            if any(re.search(r"[Tt ]\d{2}:\d{2}", value) for value in values):
+                continue
+            valid = sum(count for value, count in values.items() if normalize_date(value))
+            if valid / total >= 0.9:
+                dates.add(name)
+        elif not any(re.fullmatch(r"0\d+", value) for value in values):
+            valid = sum(count for value, count in values.items() if normalize_number(value))
+            if valid / total >= 0.9:
+                numbers.add(name)
+    return dates, numbers
+
+
 def clean_file(source, destination, *, encoding=None, delimiter=None, profile="auto",
                dates=(), numbers=(), nulls=(), aliases=None):
     header, raw_rows, encoding, delimiter = load(source, encoding, delimiter)
-    orders = profile == "orders" or (profile == "auto" and ORDER_FIELDS <= set(header))
+    rules = {}
+    if profile == "orders":
+        rules = json.loads((BASE / "profiles" / "orders.json").read_text(encoding="utf-8"))
+    preset_dates = set(rules.get("dates", ()))
+    preset_numbers = set(rules.get("numbers", ()))
+    canonical = rules.get("canonical", {})
+    preset_fields = preset_dates | preset_numbers | canonical.keys() | set(rules.get("text", ()))
+    preset_nulls = set(rules.get("nulls", ()))
+    unnamed_markers = {"", *rules.get("unnamed_markers", ())}
     explicit_dates, explicit_numbers = set(dates), set(numbers)
     if explicit_dates & explicit_numbers:
         raise ValueError("Для каждого столбца укажите один тип")
     unknown = (explicit_dates | explicit_numbers) - set(header)
     if unknown:
         raise ValueError(f"Не найдены столбцы: {', '.join(sorted(unknown))}")
-    dates = explicit_dates | ({"Дата"} - explicit_numbers if orders else set())
-    numbers = explicit_numbers | ({"Сумма", "Кол-во"} - explicit_dates if orders else set())
+    dates = explicit_dates | (preset_dates - explicit_numbers)
+    numbers = explicit_numbers | (preset_numbers - explicit_dates)
+    inferred = set()
+    if profile == "auto":
+        alias_fields = set(aliases) if isinstance(aliases, dict) else set()
+        inferred_dates, inferred_numbers = infer_columns(header, raw_rows, dates | numbers | alias_fields)
+        inferred = inferred_dates | inferred_numbers
+        dates |= inferred_dates
+        numbers |= inferred_numbers
     markers = {value.strip().casefold() for value in nulls if value.strip()}
     stats = Counter(input=len(raw_rows))
-    indices = prepare_columns(header, raw_rows, orders, stats)
+    indices = prepare_columns(header, raw_rows, unnamed_markers, stats)
     fields = [header[index] for index in indices]
     if not fields:
         raise ValueError("В CSV отсутствуют столбцы с именем или значениями")
 
-    lookups = canonical_lookups(orders, {} if aliases is None else aliases, fields, dates | numbers)
+    lookups = canonical_lookups(canonical, {} if aliases is None else aliases, fields, dates | numbers)
     columns = []
     for index, name in zip(indices, fields):
         normalize = normalize_date if name in dates else normalize_number if name in numbers else None
-        missing = markers | (ORDER_NULLS if orders and name in ORDER_FIELDS else set())
+        missing = markers | (preset_nulls if name in preset_fields else set())
         lookup = lookups.get(name)
         if normalize or lookup or missing:
             source_values = pd.Series([row[index] for row in raw_rows], dtype=object)
-            values = clean_column(source_values, name, normalize, lookup, missing, stats)
+            values = clean_column(source_values, name, normalize, lookup, missing, stats, name in inferred)
         else:
             values = [row[index].strip() for row in raw_rows]
         columns.append(values)
@@ -311,6 +344,33 @@ def clean_file(source, destination, *, encoding=None, delimiter=None, profile="a
     return fields, clean_rows, stats, encoding, delimiter
 
 
+def select_source(requested, directory):
+    directory = directory.resolve()
+    if requested is None:
+        choices = sorted(
+            path for path in directory.iterdir()
+            if path.suffix.lower() == ".csv" and path.is_file() and path.resolve().parent == directory
+        )
+        if not choices:
+            raise ValueError("Добавьте CSV-файл в dirty_csv/")
+        for index, path in enumerate(choices, 1):
+            print(f"{index}. {path.name}")
+        try:
+            choice = int(input("Выберите номер файла: "))
+        except (EOFError, ValueError):
+            raise ValueError("Укажите номер из списка или передайте имя CSV при запуске") from None
+        if not 1 <= choice <= len(choices):
+            raise ValueError("Номер файла вне списка")
+        return choices[choice - 1]
+    path = directory / requested if requested.parent == Path(".") else requested
+    if not path.is_absolute() and path.parts[0] == directory.name:
+        path = directory.parent / path
+    path = path.resolve()
+    if path.parent != directory or path.suffix.lower() != ".csv" or not path.is_file():
+        raise ValueError("Выберите существующий CSV-файл из dirty_csv/")
+    return path
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", nargs="?", type=Path)
@@ -325,11 +385,15 @@ def main():
     parser.add_argument("--log", type=Path, help="Сохранить отчёт об очистке")
     parser.add_argument("--chart", type=Path, help="Сохранить график наблюдений")
     args = parser.parse_args()
-    source = args.source or BASE / "dirty_csv" / "dirty_data.csv"
-    destination = args.destination or (
-        source.with_name(f"{source.stem}_clean.csv") if args.source else BASE / "clean_csv" / "clean_data.csv"
-    )
-    log = args.log or (BASE / "cleaning_log.txt" if args.source is None else None)
+    try:
+        source = select_source(args.source, BASE / "dirty_csv")
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    destination = args.destination or BASE / "clean_csv" / source.name
+    log = args.log
+    for output in (destination, log, args.chart):
+        if output and output.resolve().is_relative_to((BASE / "dirty_csv").resolve()):
+            parser.error("Сохраните результат вне папки dirty_csv/")
     paths = [path for path in (source, destination, log, args.chart, args.canonical) if path is not None]
     existing = [path.stat() for path in paths if path.exists()]
     if len({path.resolve() for path in paths}) != len(paths) or len({
@@ -340,6 +404,8 @@ def main():
     start = perf_counter()
     try:
         aliases = json.loads(args.canonical.read_text(encoding="utf-8-sig")) if args.canonical else {}
+        if args.destination is None:
+            destination.parent.mkdir(exist_ok=True)
         fields, rows, stats, encoding, delimiter = clean_file(
             source, destination, encoding=args.encoding,
             delimiter="\t" if args.delimiter == "tab" else args.delimiter,
@@ -351,7 +417,7 @@ def main():
             f"{stats['input']} → {len(rows)} записей за {duration:.2f} мс. "
             f"Пустых: {stats['blank']}, дублей: {stats['duplicate']}."
         )
-        print(summary)
+        print(f"{summary} → {destination}")
         if log:
             details = [f"Удалено безымянных служебных столбцов: {stats['unnamed_removed']}"]
             details.extend(f"{name}: {count}" for name, count in stats.items() if " · " in name)

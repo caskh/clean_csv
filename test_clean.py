@@ -1,10 +1,14 @@
 import csv
 import unittest
 from collections import Counter
+from contextlib import redirect_stdout
+from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from clean import clean_file
+from unittest.mock import patch
+
+from clean import clean_file, main, select_source
 from csv_insights import find_panels
 
 
@@ -58,9 +62,19 @@ class CleanCSVTests(unittest.TestCase):
         self.assertEqual(counts["Справочник · Result"], 1)
         self.assertEqual(counts["duplicate"], 1)
 
+    def test_order_headers_do_not_enable_sample_dictionary(self):
+        self.source.write_text(
+            "Дата,Клиент,Город,Сумма,Кол-во,Статус,Менеджер,Комментарий\n"
+            "2026-01-01,example,москва,42,1,новый,петров,NA\n", encoding="utf-8"
+        )
+        _, rows, *_ = clean_file(self.source, self.result)
+        self.assertEqual(rows[0][2:], ("москва", "42", "1", "новый", "петров", "NA"))
+        _, rows, *_ = clean_file(self.source, self.result, profile="orders")
+        self.assertEqual(rows[0][2:], ("Москва", "42", "1", "новый", "Петров", ""))
+
     def test_repository_sample_keeps_negative_amounts_and_zero_quantities(self):
         source = Path(__file__).with_name("dirty_csv") / "dirty_data.csv"
-        fields, rows, counts, encoding, _ = clean_file(source, self.result)
+        fields, rows, counts, encoding, _ = clean_file(source, self.result, profile="orders")
         self.assertEqual(encoding, "cp866")
         self.assertEqual((counts["input"], len(rows), counts["blank"], counts["duplicate"]),
                          (500, 442, 38, 20))
@@ -69,6 +83,31 @@ class CleanCSVTests(unittest.TestCase):
         self.assertEqual(sum(row[fields.index("Кол-во")] == "0" for row in rows), 45)
         with self.result.open(encoding="utf-8", newline="") as stream:
             self.assertEqual(list(csv.reader(stream)), [fields] + list(map(list, rows)))
+
+    def test_menu_only_cleans_selected_file_and_detects_its_schema(self):
+        root = self.source.parent
+        directory = root / "dirty_csv"
+        directory.mkdir()
+        (directory / "broken.csv").write_text("col\ntoo,many,fields\n")
+        selected = directory / "visits.CSV"
+        selected.write_text("visit_id;visit_date;wait_minutes\n007;18/09/2026;3,5\n")
+        with patch("clean.BASE", root), patch("sys.argv", ["clean.py"]), \
+             patch("builtins.input", return_value="2"), redirect_stdout(StringIO()):
+            main()
+        self.assertEqual(list((root / "clean_csv").iterdir()), [root / "clean_csv" / selected.name])
+        self.assertEqual((root / "clean_csv" / selected.name).read_text(),
+                         "visit_id,visit_date,wait_minutes\n007,2026-09-18,3.5\n")
+        self.assertEqual(select_source(Path(selected.name), directory), selected)
+        with self.assertRaises(ValueError):
+            select_source(root / "clean_csv" / selected.name, directory)
+
+    def test_auto_inference_keeps_unrecognized_values_and_timestamp_precision(self):
+        self.source.write_text("id,price,posted_on\n" + "".join(
+            f"{i},{'pending' if i == 9 else '2.50'},2026-04-03T10:00:00Z\n" for i in range(10)
+        ))
+        _, rows, *_ = clean_file(self.source, self.result)
+        self.assertEqual(rows[0], ("0", "2.5", "2026-04-03T10:00:00Z"))
+        self.assertEqual(rows[-1][1], "pending")
 
     def test_chart_chooses_actual_columns_and_uses_fallback_for_small_tables(self):
         fields = ["id", "temperature", "consumption", "region", "outcome"]
