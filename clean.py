@@ -1,457 +1,501 @@
 #!/usr/bin/env python3
-"""clean.py — векторная очистка «грязного» CSV за один проход.
-
-Принципы:
-* ни одного `for` по строкам: все правки — методы pandas над Series
-  (.str.*, .map, .mask), поэтому время линейно и не зависит от Python-цикла;
-* каждое правило считает, сколько значений изменило, и пишет в лог «было → стало»;
-* справочники канонические: ключи строит тот же нормализатор, что и данные,
-  поэтому новые опечатки схлопываются без ручного перечисления вариантов;
-* кодировка и разделитель определяются автоматически (utf-8-sig / cp866 / cp1251);
-* время каждого этапа замеряется отдельно (time.perf_counter).
-
-Запуск:  python clean.py [вход.csv] [выход.csv]
-"""
+"""Очистка CSV произвольной структуры и отдельный профиль для таблиц заказов."""
 from __future__ import annotations
 
+import argparse
+import csv
 import io
+import json
+import os
 import re
-import sys
-import time
+import unicodedata
+from collections import Counter
+from contextlib import ExitStack, contextmanager
+from datetime import date
+from functools import partial
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from time import perf_counter
 
+import numpy as np
 import pandas as pd
 
+
 BASE = Path(__file__).resolve().parent
-
-FIELDS = (
-    "Дата", "Клиент", "Город", "Сумма", "Кол-во", "Статус", "Менеджер", "Комментарий",
-)
-TEXT_FIELDS = ("Клиент", "Город", "Статус", "Менеджер", "Комментарий")
-
-DATE_MIN = pd.Timestamp("2015-01-01")
-DATE_MAX = pd.Timestamp("2030-12-31")
-
-MONTHS = {name: n for n, name in enumerate(
-    "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split(), 1)}
-MONTHS.update({name: n for n, name in enumerate(
-    "январь февраль март апрель май июнь июль август сентябрь октябрь ноябрь декабрь".split(), 1)})
-
-NULLS = frozenset({
-    "", "-", "—", "–", "n/a", "na", "нет", "не указан", "не указана", "не указано",
-    "nan", "none", "null", "?", "б/н",
-})
-NULLS_TEXT = NULLS | {"0"}  # «0» — маркер пустоты только для текстовых полей
-
-# Канонические значения. Ключи для поиска строятся нормализатором автоматически,
-# поэтому 'ООО «Сигма»', 'ooo "сигма"' и версия с латинскими гомоглифами
-# попадут в один ключ без перечисления вариантов вручную.
-CLIENTS = (
-    'ООО "Ромашка"', 'ЗАО "Север"', 'ИП Иванов А.А.', 'ООО "Сигма"', 'ООО "Мираж"',
-    'ООО "ТехноСервис"', 'ООО "Альфа-Трейд"', 'ООО "ЛУЧ"', 'АО "Гранит"',
-    'ООО "Вектор"', 'Петров П.П.',
-)
-CITIES = (
-    "Москва", "Санкт-Петербург", "Ростов-на-Дону", "Казань", "Екатеринбург",
-    "Новосибирск", "Нижний Новгород", "Краснодар", "Самара",
-)
-STATUSES = ("Оплачен", "Отменён", "В работе", "Ожидает")
-MANAGERS = ("Сидоров", "Сидорова", "Волков", "Смирнова", "Кузнецов", "Петров")
-
-# Латинские буквы, визуально неотличимые от кириллических: «AО "Гранит"» с латинской «A».
-LAT2CYR = str.maketrans({
-    "a": "а", "e": "е", "o": "о", "p": "р", "c": "с", "x": "х", "y": "у",
-    "k": "к", "m": "м", "t": "т", "h": "н", "b": "в",
-    "A": "А", "B": "В", "E": "Е", "K": "К", "M": "М", "H": "Н",
-    "O": "О", "P": "Р", "C": "С", "T": "Т", "X": "Х",
-})
+HOMOGLYPHS = str.maketrans("aeopcyxkmthb", "аеорсухкмтнв")
+MONTHS = {
+    name: index
+    for names in (
+        "январь февраль март апрель май июнь июль август сентябрь октябрь ноябрь декабрь",
+        "января февраля марта апреля мая июня июля августа сентября октября ноября декабря",
+    )
+    for index, name in enumerate(names.split(), 1)
+}
+DAY_FIRST = re.compile(r"([0-9]{1,2})([./])([0-9]{1,2})\2([0-9]{4}|[0-9]{2})")
+NAMED_DATE = re.compile(r"([0-9]{1,2})\s+([а-яё]+)\s+([0-9]{4})")
+NUMBER = re.compile(r"([+-]?)([0-9][0-9., ]*)(?:\s*(?:₽|руб\.?|шт\.?))?")
+DELIMITERS = (";", ",", "\t", "|")
+CYRILLIC_WORD = re.compile(r"[А-Яа-яЁё]+")
 
 
-# --------------------------------------------------------------- утилиты
-
-class Timer:
-    """Замер этапов: каждый tick фиксирует время, прошедшее с предыдущего."""
-
-    def __init__(self) -> None:
-        self.rows: list[tuple[str, float]] = []
-        self._t = time.perf_counter()
-
-    def tick(self, name: str) -> None:
-        now = time.perf_counter()
-        self.rows.append((name, (now - self._t) * 1000))
-        self._t = now
+def canon_key(value):
+    text = unicodedata.normalize("NFKC", value).casefold().replace("ё", "е")
+    return " ".join(re.sub(r'["«»“”„‟.]', "", text.translate(HOMOGLYPHS)).split())
 
 
-def norm_series(s: pd.Series) -> pd.Series:
-    """Векторная нормализация строк: регистр, ё, гомоглифы, кавычки, пунктуация."""
-    t = (s.astype("string")
-          .str.normalize("NFKC")
-          .str.replace("\u00a0", " ", regex=False)
-          .str.strip()
-          .str.lower()
-          .str.replace("ё", "е", regex=False)
-          .str.translate(LAT2CYR))
-    t = t.str.replace(r"[«»“”„‟]", '"', regex=True)
-    t = t.str.replace(r'"\s*"', '"', regex=True)          # ромашка"" → ромашка"
-    t = t.str.replace(r"[^\w\s\"-]", " ", regex=True)
-    return t.str.replace(r"\s+", " ", regex=True).str.strip()
+def read_text(source, encoding):
+    raw = source.read_bytes()
+    if encoding:
+        return raw.decode(encoding).removeprefix("\ufeff"), encoding
+    for bom, name in (
+        ((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff"), "utf-32"),
+        ((b"\xff\xfe", b"\xfe\xff"), "utf-16"),
+    ):
+        if raw.startswith(bom):
+            return raw.decode(name), name
+    try:
+        return raw.decode("utf-8-sig"), "utf-8"
+    except UnicodeDecodeError:
+        candidates = []
+        for name in ("cp866", "cp1251", "koi8-r"):
+            try:
+                head = raw[:8192].decode(name)
+            except UnicodeDecodeError:
+                continue
+            words = CYRILLIC_WORD.findall(head)
+            cyrillic = sum(map(len, words))
+            boxes = len(re.findall(r"[\u2500-\u259f]", head))
+            mixed_case = sum(
+                len(word) for word in words
+                if not (word.islower() or word.isupper() or word.istitle())
+            )
+            candidates.append((cyrillic - 2 * boxes - mixed_case, name))
+        candidates.sort(reverse=True)
+        if not candidates or candidates[0][0] <= 0 or (
+            len(candidates) > 1 and candidates[0][0] == candidates[1][0]
+        ):
+            raise ValueError("Укажите кодировку входного файла через --encoding")
+        _, name = candidates[0]
+        return raw.decode(name), name
 
 
-def null_key(s: pd.Series) -> pd.Series:
-    """Дешёвая нормализация только для сверки с маркерами пустоты ('N/A' не съедать пунктуацией)."""
-    return (s.astype("string")
-             .str.strip()
-             .str.lower()
-             .str.replace("ё", "е", regex=False)
-             .str.replace(r"\s+", " ", regex=True))
-
-
-def loose_key(key: pd.Series) -> pd.Series:
-    """Второй уровень: без кавычек и лишних пробелов — ловит пропущенные/лишние кавычки."""
-    return key.str.replace('"', "", regex=False).str.replace(r"\s+", " ", regex=True).str.strip()
-
-
-def sample(a: pd.Series, b: pd.Series, k: int = 2) -> str:
-    """Пара «было → стало» для лога (не больше k примеров)."""
-    sa, sb = a.astype("string"), b.astype("string")
-    mask = sa.ne(sb) & sa.ne("") & sa.notna()
-    if not mask.any():
-        return ""
-    return " ; ".join(f"{x!r} → {y!r}" for x, y in zip(a[mask][:k], b[mask][:k]))
-
-
-# --------------------------------------------------------------- чтение
-
-ENCODINGS = ("utf-8-sig", "cp866", "cp1251", "koi8-r")
-
-
-def decode_best(raw: bytes) -> tuple[str, str]:
-    """Выбирает кодировку по максимуму кириллицы в первых строках."""
-    best: tuple[str, str, int] | None = None
-    for enc in ENCODINGS:
+def detect_delimiter(text):
+    candidates = []
+    stream = io.StringIO(text, newline="")
+    for delimiter in DELIMITERS:
+        stream.seek(0)
+        reader = csv.reader(stream, delimiter=delimiter, strict=True)
         try:
-            text = raw.decode(enc)
-        except UnicodeDecodeError:
+            header = next((row for row in reader if row), ())
+        except csv.Error:
             continue
-        head = text[:4000]
-        score = sum(1 for ch in head if "а" <= ch.lower() <= "я" or ch == "ё")
-        if best is None or score > best[2]:
-            best = (enc, text, score)
-    if best is None:
-        raise SystemExit("Не удалось определить кодировку файла")
-    return best[0], best[1]
-
-
-def sniff_delimiter(text: str) -> str:
-    head = text.split("\n", 1)[0]
-    return max((";", ",", "\t"), key=head.count)
-
-
-def load(path: Path) -> tuple[pd.DataFrame, dict]:
-    if not path.exists():
-        raise SystemExit(f"Файл не найден: {path}")
-    enc, text = decode_best(path.read_bytes())
-    sep = sniff_delimiter(text)
-
-    df = pd.read_csv(io.StringIO(text), sep=sep, dtype=str, keep_default_na=False,
-                     on_bad_lines="warn")
-    df.columns = [str(c).strip().lstrip("\ufeff") for c in df.columns]
-
-    extra = [c for c in df.columns if c not in FIELDS and c != ""]
-    lost_cols = [c for c in df.columns if c == ""]
-    df = df.drop(columns=lost_cols + extra, errors="ignore")
-
-    for f in FIELDS:
-        if f not in df.columns:
-            df[f] = ""
-
-    meta = {"encoding": enc, "sep": sep, "extra_cols": extra,
-            "unnamed_cols": len(lost_cols)}
-    return df[list(FIELDS)].copy(), meta
-
-
-# --------------------------------------------------------------- правила
-
-def strip_text(df: pd.DataFrame, changes: list) -> None:
-    """Лишние пробелы, неразрывные пробелы, кавычки-ёлочки — во всех текстовых полях."""
-    for col in TEXT_FIELDS:
-        raw = df[col]
-        fixed = raw.str.replace("\u00a0", " ", regex=False)
-        fixed = (fixed.str.replace(r"[ \t]+", " ", regex=True) if col == "Комментарий"
-                 else fixed.str.replace(r"\s+", " ", regex=True))
-        fixed = fixed.str.strip()
-        df[col] = fixed
-        changes.append((f"{col}: пробелы и невидимые символы",
-                        int(raw.ne(fixed).sum()), sample(raw, fixed)))
-
-
-def drop_empty_rows(df: pd.DataFrame, changes: list) -> pd.DataFrame:
-    empty = df[list(FIELDS)].apply(lambda s: s.str.strip().eq("")).all(axis=1)
-    if empty.any():
-        changes.append(("Пустые строки: удалены", int(empty.sum()), "—"))
-    return df[~empty].reset_index(drop=True)
-
-
-def drop_null_markers(df: pd.DataFrame, changes: list) -> None:
-    """Маркеры пустоты ('-', 'N/A', 'не указана') → '' до любых правок."""
-    for col in FIELDS:
-        allowed = NULLS_TEXT if col in TEXT_FIELDS else NULLS
-        key = null_key(df[col]).fillna("")
-        mask = key.isin(allowed) & df[col].ne("")
-        if mask.any():
-            values = ", ".join(map(repr, df.loc[mask, col].unique()[:3]))
-            df.loc[mask, col] = ""
-            changes.append((f"{col}: маркер пустоты → ''", int(mask.sum()), values))
-
-
-def canonize(df: pd.DataFrame, col: str, canon: tuple, changes: list) -> None:
-    """Приведение к справочнику по нормализованному ключу (2 уровня: строгий и без кавычек)."""
-    raw = df[col]
-    key = norm_series(raw)
-
-    strict = dict(zip(norm_series(pd.Series(list(canon))), canon))
-    loose = dict(zip(loose_key(norm_series(pd.Series(list(canon)))), canon))
-    loose = {k: v for k, v in loose.items() if list(loose_key(pd.Series([k])))[0] not in strict}
-
-    mapped = key.map(strict)
-    mapped = mapped.where(mapped.notna(), loose_key(key).map(loose))
-
-    empty = raw.eq("")
-    unknown = mapped.isna() & ~empty
-
-    df[col] = mapped.fillna(raw)
-    changed = raw.ne(df[col].astype("string")) & ~empty
-    changes.append((f"{col}: канонизация по справочнику ({len(canon)} значений)",
-                    int(changed.sum()), sample(raw, df[col])))
-    if unknown.any():
-        changes.append((f"{col}: НЕ найдено в справочнике (оставлено как есть)",
-                        int(unknown.sum()), ", ".join(map(repr, raw[unknown].unique()[:3]))))
-
-
-DATE_FORMATS = (
-    (r"\d{2}\.\d{2}\.\d{4}", "%d.%m.%Y"),
-    (r"\d{2}\.\d{2}\.\d{2}", "%d.%m.%y"),
-    (r"\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?", "ISO8601"),
-    (r"\d{2}/\d{2}/\d{4}", "%d/%m/%Y"),
-)
-
-
-def parse_dates(df: pd.DataFrame, changes: list) -> None:
-    """Даты: 4 формата + русские месяцы + перепутанные местами день/месяц.
-
-    Невалидные (30.02) и вне диапазона 2015–2030 → NaT, а не «тихая» дата.
-    """
-    raw = df["Дата"]
-    txt = (raw.str.replace("\u00a0", " ", regex=False)
-              .str.strip()
-              .str.replace(r"\s+", " ", regex=True))
-    out = pd.Series(pd.NaT, index=df.index, dtype="datetime64[ns]")
-
-    for pat, fmt in DATE_FORMATS:
-        mask = txt.str.fullmatch(pat).fillna(False)
-        if mask.any():
-            out.loc[mask] = pd.to_datetime(txt[mask], format=fmt, errors="coerce")
-
-    low = txt.str.lower().str.replace("ё", "е", regex=False)
-    parts = low.str.extract(r"^(\d{1,2}) ([а-я]+) (\d{4})$")
-    month = parts[1].map(MONTHS)
-    mask = month.notna()
-    if mask.any():
-        iso = (parts[2][mask] + "-"
-               + month[mask].astype(int).astype(str).str.zfill(2) + "-"
-               + parts[0][mask].str.zfill(2))
-        out.loc[mask] = pd.to_datetime(iso, format="%Y-%m-%d", errors="coerce")
-
-    # mm.dd.yyyy: месяц > 12 — значит день и месяц переставлены (28.02 вместо 02.28)
-    swap_parts = txt.str.extract(r"^(\d{2})\.(\d{2})\.(\d{4})$")
-    day = pd.to_numeric(swap_parts[0], errors="coerce")
-    mon = pd.to_numeric(swap_parts[1], errors="coerce")
-    swap = out.isna() & (mon > 12) & (day <= 12)
-    n_swap = int(swap.sum())
-    if n_swap:
-        iso = (swap_parts[2][swap] + "-"
-               + day[swap].astype(int).astype(str).str.zfill(2) + "-"
-               + mon[swap].astype(int).astype(str).str.zfill(2))
-        out.loc[swap] = pd.to_datetime(iso, format="%Y-%m-%d", errors="coerce")
-
-    out = out.mask((out < DATE_MIN) | (out > DATE_MAX))
-
-    filled = raw.ne("")
-    ok = filled & out.notna()
-    bad = filled & out.isna()
-    df["Дата"] = out
-    iso = out.dt.strftime("%Y-%m-%d")
-    changed = ok & txt.ne(iso)
-
-    changes.append(("Дата: распознано и приведено к ISO", int(changed.sum()),
-                    sample(txt[changed], iso[changed])))
-    if n_swap:
-        changes.append(("Дата: mm.dd.yyyy — день и месяц переставлены", n_swap,
-                        sample(txt[swap], out[swap].dt.strftime("%Y-%m-%d"))))
-    if bad.any():
-        changes.append(("Дата: невалидная (невозможная или вне 2015–2030) → NaT",
-                        int(bad.sum()), ", ".join(map(repr, txt[bad].unique()[:3]))))
-
-
-def parse_money(s: pd.Series) -> pd.Series:
-    """'1 234,56 ₽' → 1234.56 ; '1.234,56' → 1234.56 ; '5 шт.' → 5."""
-    t = (s.str.replace("\u00a0", " ", regex=False)
-          .str.replace(r"[^\d,.\-]", "", regex=True))
-    both = t.str.contains(",", na=False) & t.str.contains(r"\.", na=False)
-    t = t.mask(both, t.str.replace(".", "", regex=False))   # точка = разделитель тысяч
-    t = t.str.replace(",", ".", regex=False)
-    return pd.to_numeric(t, errors="coerce")
-
-
-def clean_numbers(df: pd.DataFrame, changes: list) -> None:
-    for col, dec in (("Сумма", 2), ("Кол-во", 3)):
-        raw = df[col]
-        parsed = parse_money(raw).round(dec)
-        nonempty = raw.ne("")
-        formatted = parsed.map(lambda x: "" if pd.isna(x) else f"{x:g}")
-
-        df[col] = parsed
-        junk = raw.str.contains(r"[^\d.\-]", regex=True, na=False)
-        changed = nonempty & parsed.notna() & junk
-        changes.append((f"{col}: мусор в числе убран", int(changed.sum()),
-                        sample(raw[changed], formatted[changed])))
-
-        bad = nonempty & parsed.isna()
-        if bad.any():
-            changes.append((f"{col}: не число → пусто", int(bad.sum()),
-                            ", ".join(map(repr, raw[bad].unique()[:3]))))
-
-        neg = df[col] < 0
-        if neg.any():
-            df.loc[neg, col] = df.loc[neg, col].abs()
-            changes.append((f"{col}: отрицательное значение → по модулю", int(neg.sum()),
-                            f"например: {raw[neg].iat[0]!r}"))
-
-        if col == "Кол-во":
-            zero = df[col].eq(0)
-            if zero.any():
-                df.loc[zero, col] = pd.NA
-                changes.append(("Кол-во: 0 → пусто", int(zero.sum()), "—"))
-
-
-def dedup(df: pd.DataFrame, changes: list) -> pd.DataFrame:
-    """1) полные дубли после нормализации; 2) дубли по бизнес-ключу (клиент+дата+сумма+кол-во)."""
-    before = len(df)
-
-    full = df.astype("string").duplicated(keep="first")
-    n_full = int(full.sum())
-
-    key = (df["Клиент"].astype("string") + "|"
-           + df["Дата"].astype("string") + "|"
-           + df["Сумма"].round(2).astype("string") + "|"
-           + df["Кол-во"].astype("string"))
-    # Бизнес-ключ работает только там, где он вообще есть: пустые дата/сумма/кол-во
-    # дают ложные «дубли» (десятки разных строк схлопываются в одну).
-    key_ok = df["Дата"].notna() & df["Сумма"].notna() & df["Кол-во"].notna()
-    biz = key.duplicated(keep="first") & ~full & key_ok
-    n_biz = int(biz.sum())
-
-    df = df[~(full | biz)].copy()
-
-    changes.append(("Дубли: полное совпадение строк", n_full, "оставлена первая"))
-    changes.append(("Дубли: совпали клиент + дата + сумма + кол-во", n_biz, "оставлена первая"))
-    changes.append((f"Строк: {before} → {len(df)}", before - len(df), "—"))
-    return df.reset_index(drop=True)
-
-
-# --------------------------------------------------------------- вывод
-
-def write_log(path: Path, meta: dict, src: Path, dst: Path, rows_in: int,
-              rows_out: int, changes: list, timer: Timer, df: pd.DataFrame) -> None:
-    W = 60
-    lines = [
-        "ОЧИСТКА CSV — cleaning_log.txt",
-        f"вход:  {src.name}  ({rows_in} строк, кодировка {meta['encoding']}, "
-        f"разделитель {meta['sep']!r})",
-        f"выход: {dst.name}  ({rows_out} строк)",
-    ]
-    if meta["extra_cols"]:
-        lines.append(f"отброшены лишние колонки: {meta['extra_cols']}")
-    if meta["unnamed_cols"]:
-        lines.append(f"отброшены безымянные колонки: {meta['unnamed_cols']}")
-
-    lines += ["", f"{'ПРАВИЛО':<{W}}{'ЗАТРОНУТО':>10}", "-" * (W + 10)]
-    for rule, n, ex in changes:
-        lines.append(f"{rule:<{W}}{n:>10}")
-        if ex and ex != "—":
-            lines.append(f"    было → стало: {ex}")
-
-    lines += ["", "САМОПРОВЕРКА", "-" * (W + 10)]
-    biz_key = (df["Клиент"].astype("string") + "|"
-               + df["Дата"].astype("string") + "|"
-               + df["Сумма"].round(2).astype("string") + "|"
-               + df["Кол-во"].astype("string"))
-    key_ok = df["Дата"].notna() & df["Сумма"].notna() & df["Кол-во"].notna()
-    checks = [
-        ("пустых дат", int(df["Дата"].isna().sum())),
-        ("пустых сумм", int(df["Сумма"].isna().sum())),
-        ("отрицательных сумм", int((df["Сумма"] < 0).sum())),
-        ("дублей по бизнес-ключу", int((biz_key.duplicated() & key_ok).sum())),
-        ("уникальных клиентов", int(df["Клиент"].nunique())),
-        ("уникальных городов", int(df["Город"].nunique())),
-    ]
-    for name, value in checks:
-        lines.append(f"{name:<{W}}{value:>10}")
-
-    lines += ["", "ВРЕМЯ ЭТАПОВ", "-" * (W + 10), f"{'ЭТАП':<{W}}{'мс':>10}"]
-    for name, ms in timer.rows:
-        lines.append(f"{name:<{W}}{ms:>10.2f}")
-    lines.append(f"{'ИТОГО':<{W}}{sum(ms for _, ms in timer.rows):>10.2f}")
-
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-
-def main(argv: list[str]) -> None:
-    src = Path(argv[1]) if len(argv) > 1 else BASE / "dirty.csv"
-    dst = Path(argv[2]) if len(argv) > 2 else BASE / "clean.csv"
-
-    tm = Timer()
-    df, meta = load(src)
-    tm.tick("чтение CSV")
-    rows_in = len(df)
-    changes: list = []
-
-    strip_text(df, changes)
-    tm.tick("пробелы и кавычки")
-
-    df = drop_empty_rows(df, changes)
-    drop_null_markers(df, changes)
-    tm.tick("пустоты")
-
-    canonize(df, "Клиент", CLIENTS, changes)
-    canonize(df, "Город", CITIES, changes)
-    canonize(df, "Статус", STATUSES, changes)
-    canonize(df, "Менеджер", MANAGERS, changes)
-    tm.tick("канонизация справочников")
-
-    parse_dates(df, changes)
-    tm.tick("даты")
-
-    clean_numbers(df, changes)
-    tm.tick("числа")
-
-    df = dedup(df, changes)
-    tm.tick("дедупликация")
-
-    df = df.sort_values("Дата", kind="mergesort").reset_index(drop=True)
-    tm.tick("сортировка по дате")
-
-    out = df.copy()
-    out["Дата"] = out["Дата"].dt.strftime("%Y-%m-%d").fillna("")
-    out.to_csv(dst, index=False, encoding="utf-8-sig", lineterminator="\n")
-    tm.tick("запись CSV")
-
-    write_log(BASE / "cleaning_log.txt", meta, src, dst, rows_in, len(df), changes, tm, df)
-
-    total = sum(ms for _, ms in tm.rows)
-    print(f"{src.name} [{meta['encoding']}, sep={meta['sep']!r}]: "
-          f"{rows_in} → {len(df)} строк за {total / 1000:.4f} с → {dst.name}")
+        if len(header) > 1:
+            candidates.append(delimiter)
+    if len(candidates) > 1:
+        choices = ", ".join("tab" if candidate == "\t" else repr(candidate) for candidate in candidates)
+        raise ValueError(f"В заголовке несколько возможных разделителей ({choices}). Укажите --delimiter")
+    return candidates[0] if candidates else ","
+
+
+def load(source, encoding=None, delimiter=None):
+    text, encoding = read_text(source, encoding)
+    if "\x00" in text:
+        raise ValueError("В CSV есть нулевые символы. Проверьте кодировку (--encoding)")
+    delimiter = delimiter or detect_delimiter(text)
+    reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
+    header = next((row for row in reader if row), None)
+    if header is None:
+        raise ValueError("В CSV отсутствует заголовок")
+    header = [name.strip() for name in header]
+    named = {name for name in header if name}
+    if len(named) != sum(bool(name) for name in header):
+        raise ValueError("В CSV есть повторяющиеся названия столбцов")
+
+    rows = []
+    for row in reader:
+        if len(row) > len(header):
+            raise ValueError(
+                f"Строка {reader.line_num}: получено {len(row)} полей при {len(header)} столбцах"
+            )
+        if len(row) < len(header):
+            row.extend([""] * (len(header) - len(row)))
+        rows.append(tuple(map(str.strip, row)))
+    return header, rows, encoding, delimiter
+
+
+def normalize_date(value, *, order=None):
+    match = DAY_FIRST.fullmatch(value)
+    named = NAMED_DATE.fullmatch(value.casefold())
+    try:
+        if match:
+            day, month = int(match[1]), int(match[3])
+            if order == "mdy" or (order is None and 13 <= month <= 31):
+                day, month = month, day
+            elif order is None and 1 <= day <= 12 and 1 <= month <= 12 and day != month:
+                return ""
+            year = int(match[4])
+            if len(match[4]) == 2:
+                year += 2000 if year <= 68 else 1900
+            return date(year, month, day).isoformat()
+        if named and named[2] in MONTHS:
+            return date(int(named[3]), MONTHS[named[2]], int(named[1])).isoformat()
+        return date.fromisoformat(value).isoformat()
+    except ValueError:
+        return ""
+
+
+def normalize_number(value, *, decimal=None):
+    match = NUMBER.fullmatch(" ".join(value.casefold().split()))
+    if not match:
+        return ""
+    sign, digits = match.groups()
+    digits = digits.strip()
+    dot, comma = digits.rfind("."), digits.rfind(",")
+    decimal_at = digits.rfind(decimal) if decimal else max(dot, comma)
+    integer, fraction = digits, ""
+    if decimal_at >= 0 and (decimal or digits.count(digits[decimal_at]) == 1):
+        integer, fraction = digits[:decimal_at], digits[decimal_at + 1:]
+        if not fraction.isascii() or not fraction.isdigit():
+            return ""
+        if decimal and decimal in integer:
+            return ""
+        if decimal is None and len(fraction) == 3 and re.fullmatch(r"[1-9][0-9]{0,2}", integer):
+            return ""
+    groups = re.split(r"[., ]", integer)
+    if len(groups) > 1:
+        separators = set(integer) & {".", ",", " "}
+        if len(separators) != 1 or not (1 <= len(groups[0]) <= 3) or any(
+            len(group) != 3 for group in groups[1:]
+        ):
+            return ""
+    integer = "".join(groups).lstrip("0") or "0"
+    fraction = fraction.rstrip("0")
+    number = f"{integer}.{fraction}" if fraction else integer
+    return "-" + number if sign == "-" and number != "0" else number
+
+
+def prepare_columns(header, raw_rows, unnamed_markers, stats):
+    indices = []
+    used_names = set(header)
+    for index, name in enumerate(header):
+        if not name:
+            values = {row[index] for row in raw_rows}
+            if values <= unnamed_markers:
+                stats["unnamed_removed"] += 1
+                continue
+            name = f"column_{index + 1}"
+            while name in used_names:
+                name += "_"
+            used_names.add(name)
+            header[index] = name
+        indices.append(index)
+    return indices
+
+
+def canonical_lookups(defaults, aliases, fields, typed):
+    lookups = {
+        name: {canon_key(value): value for value in values}
+        for name, values in defaults.items() if name not in typed
+    }
+    if not isinstance(aliases, dict):
+        raise ValueError("Справочник должен быть JSON-объектом со столбцами")
+    for name, mapping in aliases.items():
+        if name not in fields or name in typed or not isinstance(mapping, dict):
+            raise ValueError(f"Неверный текстовый столбец в справочнике: {name}")
+        lookup = {}
+        for alias, canonical in mapping.items():
+            if not isinstance(alias, str) or not isinstance(canonical, str):
+                raise ValueError(f"Неверная замена в справочнике для столбца «{name}»")
+            canonical = canonical.strip()
+            keys = (canon_key(alias), canon_key(canonical))
+            if not all(keys):
+                raise ValueError(f"Пустая замена в справочнике для столбца «{name}»")
+            for key in keys:
+                if lookup.setdefault(key, canonical) != canonical:
+                    raise ValueError(f"Противоречивые замены в справочнике для столбца «{name}»")
+        lookups[name] = lookup
+    return lookups
+
+
+def clean_column(series, name, normalize, lookup, missing, stats, keep_invalid):
+    # Normalize each distinct spelling once, weighting audit counts by its frequency.
+    codes, distinct = pd.factorize(series, sort=False)
+    frequencies = np.bincount(codes).tolist()
+    replacements = []
+    for value, count in zip(distinct, frequencies):
+        if value and value.casefold() in missing:
+            stats[f"Пропуски · {name}"] += count
+            value = ""
+        elif value:
+            if normalize:
+                fixed = normalize(value)
+                if fixed != value:
+                    label = "Формат" if fixed else (
+                        "Сохранено нераспознанных" if keep_invalid else "Очищено нераспознанных"
+                    )
+                    stats[f"{label} · {name}"] += count
+                if fixed or not keep_invalid:
+                    value = fixed
+            elif lookup:
+                fixed = lookup.get(canon_key(value), value)
+                if fixed != value:
+                    stats[f"Справочник · {name}"] += count
+                value = fixed
+            if value and value.casefold() in missing:
+                stats[f"Пропуски · {name}"] += count
+                value = ""
+        replacements.append(value)
+    return np.asarray(replacements, dtype=object)[codes]
+
+
+def infer_columns(header, rows, configured, missing, parse_date, parse_number):
+    """Infer common date and measurement fields only when the values support the name."""
+    dates, numbers = set(), set()
+    for index, name in enumerate(header):
+        words = set(re.findall(r"[^\W_]+", name.casefold()))
+        if name in configured or words & {"id", "code", "код", "sku", "zip"}:
+            continue
+        date_hint = bool(words & {"date", "дата"}) or name.casefold().endswith("_on")
+        number_hint = bool(words & {
+            "amount", "total", "price", "quantity", "count", "units", "minutes", "hours",
+            "days", "nights", "pct", "percent", "сумма", "цена", "количество",
+        })
+        if not date_hint and not number_hint:
+            continue
+        values = Counter(row[index] for row in rows)
+        values.pop("", None)
+        if missing:
+            values = Counter({value: count for value, count in values.items() if value.casefold() not in missing})
+        if not values:
+            continue
+        total = sum(values.values())
+        if date_hint:
+            # Timestamp columns must keep the time component.
+            if any(re.search(r"[Tt ]\d{2}:\d{2}", value) for value in values):
+                continue
+            valid = sum(count for value, count in values.items() if parse_date(value))
+            if valid / total >= 0.9:
+                dates.add(name)
+        elif not any(re.fullmatch(r"0\d+", value) for value in values):
+            valid = sum(count for value, count in values.items() if parse_number(value))
+            if valid / total >= 0.9:
+                numbers.add(name)
+    return dates, numbers
+
+
+def process_file(source, *, encoding=None, delimiter=None, profile="auto",
+                 dates=(), numbers=(), nulls=(), aliases=None, date_order=None,
+                 decimal=None, blank_invalid=False, deduplicate_normalized=False):
+    header, raw_rows, encoding, delimiter = load(source, encoding, delimiter)
+    rules = {}
+    if profile == "orders":
+        rules = json.loads((BASE / "profiles" / "orders.json").read_text(encoding="utf-8"))
+    preset_dates = set(rules.get("dates", ()))
+    preset_numbers = set(rules.get("numbers", ()))
+    canonical = rules.get("canonical", {})
+    preset_fields = preset_dates | preset_numbers | canonical.keys() | set(rules.get("text", ()))
+    preset_nulls = set(rules.get("nulls", ()))
+    unnamed_markers = {"", *rules.get("unnamed_markers", ())}
+    markers = {"n/a"}
+    markers.update(value.strip().casefold() for value in nulls if value.strip())
+    stats = Counter(input=len(raw_rows))
+    indices = prepare_columns(header, raw_rows, unnamed_markers, stats)
+    fields = [header[index] for index in indices]
+    if not fields:
+        raise ValueError("В CSV отсутствуют столбцы с именем или значениями")
+    explicit_dates, explicit_numbers = set(dates), set(numbers)
+    if explicit_dates & explicit_numbers:
+        raise ValueError("Для каждого столбца укажите один тип")
+    unknown = (explicit_dates | explicit_numbers) - set(fields)
+    if unknown:
+        raise ValueError(f"Не найдены столбцы: {', '.join(sorted(unknown))}")
+    dates = explicit_dates | (preset_dates - explicit_numbers)
+    numbers = explicit_numbers | (preset_numbers - explicit_dates)
+    parse_date = partial(normalize_date, order=date_order) if date_order else normalize_date
+    parse_number = partial(normalize_number, decimal=decimal) if decimal else normalize_number
+    inferred = set()
+    if profile == "auto":
+        alias_fields = set(aliases) if isinstance(aliases, dict) else set()
+        inferred_dates, inferred_numbers = infer_columns(
+            header, raw_rows, dates | numbers | alias_fields, markers, parse_date, parse_number,
+        )
+        inferred = inferred_dates | inferred_numbers
+        dates |= inferred_dates
+        numbers |= inferred_numbers
+    lookups = canonical_lookups(canonical, {} if aliases is None else aliases, fields, dates | numbers)
+    columns = []
+    for index, name in zip(indices, fields):
+        normalize = parse_date if name in dates else parse_number if name in numbers else None
+        missing = markers | (preset_nulls if name in preset_fields else set())
+        lookup = lookups.get(name)
+        values = [row[index] for row in raw_rows]
+        if normalize or lookup:
+            values = clean_column(pd.Series(values, dtype=object), name, normalize, lookup, missing,
+                                  stats, not blank_invalid or name in inferred)
+        else:
+            cleaned = ["" if value.casefold() in missing else value for value in values]
+            replaced = cleaned.count("") - values.count("")
+            if replaced:
+                stats[f"Пропуски · {name}"] += replaced
+            values = cleaned
+        columns.append(values)
+    clean_rows = []
+    seen = set()
+    blank = ("",) * len(fields)
+    for original, cleaned in zip(raw_rows, zip(*columns)):
+        key = cleaned if deduplicate_normalized else original
+        if cleaned == blank:
+            stats["blank"] += 1
+        elif key in seen:
+            stats["duplicate"] += 1
+        else:
+            seen.add(key)
+            clean_rows.append(cleaned)
+    return fields, clean_rows, stats, encoding, delimiter
+
+
+@contextmanager
+def atomic_output(destination, overwrite):
+    with NamedTemporaryFile(dir=destination.parent, prefix=".clean_csv-", delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        yield temporary
+        if overwrite:
+            os.replace(temporary, destination)
+        else:
+            try:
+                os.link(temporary, destination)
+            except FileExistsError:
+                raise ValueError(f"Файл уже существует: {destination}. Укажите --overwrite") from None
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def write_csv(destination, fields, rows):
+    with destination.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\r\n")
+        writer.writerow(fields)
+        writer.writerows(rows)
+
+
+def clean_file(source, destination, *, overwrite=False, **options):
+    if destination.exists() and source.samefile(destination):
+        raise ValueError("Пути входного и выходного файлов должны различаться")
+    result = process_file(source, **options)
+    with atomic_output(destination, overwrite) as temporary:
+        write_csv(temporary, *result[:2])
+    return result
+
+
+def select_source(requested, directory):
+    directory = directory.resolve()
+    if requested is None:
+        choices = sorted(
+            path for path in directory.iterdir()
+            if path.suffix.lower() == ".csv" and path.is_file() and path.resolve().parent == directory
+        )
+        if not choices:
+            raise ValueError("Добавьте CSV-файл в dirty_csv/")
+        for index, path in enumerate(choices, 1):
+            print(f"{index}. {path.name}")
+        try:
+            choice = int(input("Выберите номер файла: "))
+        except (EOFError, ValueError):
+            raise ValueError("Укажите номер из списка или передайте имя CSV при запуске") from None
+        if not 1 <= choice <= len(choices):
+            raise ValueError("Номер файла вне списка")
+        return choices[choice - 1]
+    path = directory / requested if requested.parent == Path(".") else requested
+    if not path.is_absolute() and path.parts[0] == directory.name:
+        path = directory.parent / path
+    path = path.resolve()
+    if path.parent != directory or path.suffix.lower() != ".csv" or not path.is_file():
+        raise ValueError("Выберите существующий CSV-файл из dirty_csv/")
+    return path
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", nargs="?", type=Path)
+    parser.add_argument("destination", nargs="?", type=Path)
+    parser.add_argument("--encoding", help="Кодировка источника, например cp1251")
+    parser.add_argument("--delimiter", choices=[",", ";", "tab", "|"])
+    parser.add_argument("--profile", choices=["auto", "generic", "orders"], default="auto")
+    parser.add_argument("--date", action="append", default=[], help="Столбец с датами, можно повторять")
+    parser.add_argument("--number", action="append", default=[], help="Числовой столбец, можно повторять")
+    parser.add_argument("--date-order", choices=["dmy", "mdy"], help="Порядок дня и месяца в датах с / или .")
+    parser.add_argument("--decimal", choices=[".", ","], help="Десятичный разделитель числовых столбцов")
+    parser.add_argument("--blank-invalid", action="store_true",
+                        help="Очищать нераспознанные значения в явно типизированных столбцах")
+    parser.add_argument("--deduplicate-normalized", action="store_true",
+                        help="Удалять также совпадения, возникшие при нормализации")
+    parser.add_argument("--overwrite", action="store_true", help="Разрешить перезапись выходных файлов")
+    parser.add_argument("--null", action="append", default=[], help="Маркер пропуска, можно повторять")
+    parser.add_argument("--canonical", type=Path, help="JSON-справочник замен для текстовых столбцов")
+    parser.add_argument("--log", type=Path, help="Сохранить отчёт об очистке")
+    parser.add_argument("--chart", type=Path, help="Сохранить график наблюдений")
+    args = parser.parse_args()
+    try:
+        source = select_source(args.source, BASE / "dirty_csv")
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    output_name = re.sub(r"^dirty_", "clean_", source.name, count=1, flags=re.IGNORECASE)
+    destination = args.destination or BASE / "clean_csv" / output_name
+    log = args.log
+    outputs = tuple(path for path in (destination, log, args.chart) if path is not None)
+    for output in outputs:
+        if output and output.resolve().is_relative_to((BASE / "dirty_csv").resolve()):
+            parser.error("Сохраните результат вне папки dirty_csv/")
+    paths = [path for path in (source, destination, log, args.chart, args.canonical) if path is not None]
+    existing = [path.stat() for path in paths if path.exists()]
+    if len({path.resolve() for path in paths}) != len(paths) or len({
+        (info.st_dev, info.st_ino) for info in existing
+    }) != len(existing):
+        parser.error("Пути входных и выходных файлов должны различаться")
+
+    start = perf_counter()
+    try:
+        for output in outputs:
+            if output.is_dir():
+                raise ValueError(f"Путь результата указывает на папку: {output}")
+            if not args.overwrite and (output.exists() or output.is_symlink()):
+                raise ValueError(f"Файл уже существует: {output}. Укажите --overwrite")
+        aliases = json.loads(args.canonical.read_text(encoding="utf-8-sig")) if args.canonical else {}
+        if args.destination is None:
+            destination.parent.mkdir(exist_ok=True)
+        fields, rows, stats, encoding, delimiter = process_file(
+            source, encoding=args.encoding,
+            delimiter="\t" if args.delimiter == "tab" else args.delimiter,
+            profile=args.profile, dates=args.date, numbers=args.number, nulls=args.null, aliases=aliases,
+            date_order=args.date_order, decimal=args.decimal, blank_invalid=args.blank_invalid,
+            deduplicate_normalized=args.deduplicate_normalized,
+        )
+        with ExitStack() as stack:
+            temporary = stack.enter_context(atomic_output(destination, args.overwrite))
+            write_csv(temporary, fields, rows)
+            duration = (perf_counter() - start) * 1000
+            summary = (
+                f"{source.name} ({encoding}, разделитель {delimiter!r}): "
+                f"{stats['input']} → {len(rows)} записей за {duration:.2f} мс. "
+                f"Пустых: {stats['blank']}, дублей: {stats['duplicate']}."
+            )
+            if log:
+                temporary = stack.enter_context(atomic_output(log, args.overwrite))
+                details = [f"Удалено безымянных служебных столбцов: {stats['unnamed_removed']}"]
+                details.extend(f"{name}: {count}" for name, count in stats.items() if " · " in name)
+                temporary.write_text("\n".join([summary, f"Выход: {destination.name}", *details]) + "\n",
+                                     encoding="utf-8")
+            if args.chart:
+                from csv_insights import save_chart
+
+                temporary = stack.enter_context(atomic_output(args.chart, args.overwrite))
+                save_chart(fields, rows, stats, temporary)
+        print(f"{summary} → {destination}")
+    except ImportError as error:
+        parser.exit(1, f"Для графика нужен Matplotlib: {error}\n")
+    except (OSError, ValueError, LookupError, csv.Error) as error:
+        parser.exit(1, f"Ошибка: {error}\n")
 
 
 if __name__ == "__main__":
-    main(sys.argv)
+    main()
