@@ -119,7 +119,7 @@ class Cleaner:
         self.stats = {
             "rows_in": 0, "rows_out": 0, "empty_rows": 0, "duplicates": 0,
             "row_separators": 0, "cell_separators": 0, "dates": 0, "numbers": 0,
-            "missing": 0, "unparsed_dates": 0, "unparsed_numbers": 0, "text": 0,
+            "missing": 0, "broken_dates": 0, "broken_numbers": 0, "text": 0,
         }
 
     def cell(self, value: str, kind: str, cache: dict[str, str]) -> str:
@@ -131,15 +131,15 @@ class Cleaner:
             elif kind == "date":
                 parsed = parse_date(cleaned)
                 if parsed is None:
-                    self.stats["unparsed_dates"] += 1
-                    result = cleaned
+                    self.stats["broken_dates"] += 1
+                    result = ""
                 else:
                     result = parsed
             elif kind == "number":
                 parsed = parse_number(cleaned)
                 if parsed is None:
-                    self.stats["unparsed_numbers"] += 1
-                    result = cleaned
+                    self.stats["broken_numbers"] += 1
+                    result = ""
                 else:
                     result = parsed
             else:
@@ -234,9 +234,9 @@ def report(stats: dict[str, int], elapsed: float) -> None:
     print(f"лишние разделители: срезано полей в строках {stats['row_separators']}")
     print(f"приведено: дат {stats['dates']}, чисел {stats['numbers']}, "
           f"текста {stats['text']}, пропусков {stats['missing']}")
-    if stats["unparsed_dates"] or stats["unparsed_numbers"]:
-        print(f"не распознано и оставлено как есть: дат {stats['unparsed_dates']}, "
-              f"чисел {stats['unparsed_numbers']}")
+    if stats["broken_dates"] or stats["broken_numbers"]:
+        print(f"битые значения обнулены: дат {stats['broken_dates']}, "
+              f"чисел {stats['broken_numbers']}")
     print(f"время: {elapsed:.2f} мс "
           f"({stats['rows_in'] / max(elapsed, 0.001) * 1000:.0f} строк/с)")
 
