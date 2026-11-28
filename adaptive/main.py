@@ -1,59 +1,156 @@
 import csv
+import io
 import os
+import re
 import sys
 from datetime import date
 
 
 HEADERS = ("Дата", "Клиент", "Город", "Сумма", "Кол-во", "Статус", "Менеджер", "Комментарий")
+WHITESPACE = " \t\r\n\v\f\u00a0\u202f"
+MONTHS = {name: i for i, name in enumerate(
+    "января февраля марта апреля мая июня июля августа сентября октября ноября декабря".split(), 1
+)}
+MISSING = {"", "-", "–", "—", "n/a", "null", "none", "нет данных", "не указано", "не указана", "не указан"}
+TEXT_MARKS = str.maketrans({**dict.fromkeys('«»“”"'), ",": " ", "\u00ad": " "})
+NUMBER_SPACES = str.maketrans({"\u00a0": " ", "\u202f": " "})
+
+
+def category_key(value):
+    return " ".join(value.translate(TEXT_MARKS).lower().split())
+
+
+def categories(names, aliases):
+    return {**{category_key(name): name for name in names}, **aliases}
+
+
+CLIENTS = categories(
+    ['ООО Ромашка', 'ООО Кварц', 'АО «Гранит»', 'ИП Смирнова', 'АО «Орион»', 'ООО «Сигма»',
+     'АО Вектор', 'ООО «Альфа Трейд»', 'ООО «Меркурий»', 'ИП Петров', 'ИП Кузнецов', 'ООО Дельта'],
+    {'ооо альфа-трейд': 'ООО «Альфа Трейд»', 'ао грнаит': 'АО «Гранит»', 'оо сигма': 'ООО «Сигма»'},
+)
+CITIES = categories(
+    'Казань|Москва|Уфа|Новосибирск|Санкт-Петербург|Екатеринбург|Краснодар|Пермь|Нижний Новгород|Самара'.split('|'),
+    {'казнь': 'Казань', 'казаньь': 'Казань', 'екатеринбур': 'Екатеринбург',
+     'санкт петербург': 'Санкт-Петербург', 'санкт-пеtербург': 'Санкт-Петербург'},
+)
+STATUSES = categories(
+    ['Оплачен', 'Отгружен', 'Новый', 'Отменён', 'Возврат', 'В обработке'],
+    {'оплчен': 'Оплачен', 'отменен': 'Отменён'},
+)
+MANAGERS = categories(['Кузнецова Е.', 'Морозов Д.', 'Сидоров К.', 'Иванов А.', 'Петрова М.'], {})
+COMMENTS = categories(
+    ['доставка в пятницу', 'срочно', 'уточнить адрес', 'счёт потерян', 'самовывоз',
+     'оплата по счёту', 'нужна отсрочка'], {},
+)
+
+
+def normalize_category(value, lookup):
+    if not value:
+        return ""
+    key = category_key(value)
+    return "" if key in MISSING else lookup.get(key, value)
+
+
+def digits(value):
+    return value.isascii() and value.isdigit()
 
 
 def normalize_date(value):
-    if len(value) != 10:
-        return ""
-    if value[4] == "-" and value[7] == "-":
-        candidate = value
-    elif value[2] in "./" and value[2] == value[5]:
-        candidate = f"{value[6:]}-{value[3:5]}-{value[:2]}"
+    # Compact dates are DDMMYYYY. Slash dates prefer DMY unless only MDY is possible.
+    if len(value) == 10 and value[4] == "-" and value[7] == "-":
+        year, month, day = value[:4], value[5:7], value[8:]
+    elif len(value) == 8 and digits(value):
+        day, month, year = value[:2], value[2:4], value[4:]
+    elif "." in value or "/" in value:
+        separator = "/" if "/" in value else "."
+        parts = value.split(separator)
+        if len(parts) != 3:
+            return ""
+        day, month, year = parts
+        if separator == "/" and digits(day) and digits(month) and int(day) <= 12 < int(month):
+            day, month = month, day
     else:
-        return ""
+        parts = category_key(value).split()
+        if len(parts) != 3 or parts[1] not in MONTHS:
+            return ""
+        day, month, year = parts[0], str(MONTHS[parts[1]]), parts[2]
 
+    if not (1 <= len(day) <= 2 and 1 <= len(month) <= 2 and len(year) in (2, 4)
+            and all(map(digits, (day, month, year)))):
+        return ""
+    year_num = int(year)
+    if len(year) == 2:
+        year_num += 2000 if year_num <= 68 else 1900
     try:
-        return date.fromisoformat(candidate).isoformat()
+        return date(year_num, int(month), int(day)).isoformat()
     except ValueError:
         return ""
 
 
-def normalize_amount(value):
-    whole, separator, fraction = value.replace(",", ".").partition(".")
-    fraction = fraction if separator else "00"
-    if len(fraction) > 2 or not (whole.isascii() and whole.isdigit() and fraction.isascii() and fraction.isdigit()):
+def normalize_number(value, *, quantity=False):
+    value = value.translate(NUMBER_SPACES)
+    for suffix in (("шт.", "шт") if quantity else ("руб.", "руб", "₽")):
+        if value.endswith(suffix):
+            value = value[:-len(suffix)].rstrip(WHITESPACE)
+            break
+    negative = value.startswith("-")
+    if value.startswith(("+", "-")):
+        value = value[1:]
+    integer, separator, fraction = value.replace(",", ".").partition(".")
+    groups = integer.split(" ")
+    if not all(map(digits, groups)) or (len(groups) > 1 and (
+        len(groups[0]) > 3 or any(len(group) != 3 for group in groups[1:])
+    )):
         return ""
-    return f"{whole.lstrip('0') or '0'}.{fraction.ljust(2, '0')}"
+    if separator and (not digits(fraction) or len(fraction) > 2):
+        return ""
+
+    whole = "".join(groups).lstrip("0") or "0"
+    if quantity:
+        return "" if negative or fraction.strip("0") else whole
+    cents = fraction.ljust(2, "0")
+    sign = "-" if negative and (whole != "0" or cents != "00") else ""
+    return f"{sign}{whole}.{cents}"
 
 
 def clean_orders(input_path, output_path, *, drop_incomplete=False):
     seen = set()
     cleaned = []
-    with open(input_path, encoding="utf-8", newline="") as source:
-        reader = csv.reader(source, delimiter=";", strict=True)
-        header = next(reader, [])
-        if header:
-            header[0] = header[0].removeprefix("\ufeff")
-        if tuple(map(str.strip, header)) != HEADERS:
-            raise ValueError("Неожиданный заголовок CSV с заказами")
+    with open(input_path, encoding="utf-8-sig", newline="") as source:
+        first_line = source.readline()
+        for separator in (";", ","):
+            header = [value.strip(WHITESPACE) for value in next(csv.reader([first_line], delimiter=separator, skipinitialspace=True), [])]
+            if tuple(header[:len(HEADERS)]) == HEADERS and not any(header[len(HEADERS):]):
+                break
+        else:
+            raise ValueError("Ожидались восемь столбцов заказов; дополнительные столбцы должны быть пустыми")
 
+        # Preserve quoted contents and repair padding immediately outside CSV quotes.
+        boundary = re.escape(separator) + r"\r\n"
+        quoted_fields = re.compile(rf"(\A|[{boundary}])[ \t]*(\"(?:[^\"]|\"\")*\")[ \t]*(?=[{boundary}]|\Z)")
+        body = quoted_fields.sub(r"\1\2", source.read())
+        reader = csv.reader(io.StringIO(body, newline=""), delimiter=separator, skipinitialspace=True, strict=True)
         for record, raw in enumerate(reader, start=2):
-            if len(raw) > len(HEADERS):
-                raise ValueError(f"Лишние поля в записи {record}")
-            fields = tuple(map(str.strip, raw)) + ("",) * (len(HEADERS) - len(raw))
+            values = tuple(value.strip(WHITESPACE) for value in raw)
+            if any(values[len(HEADERS):]):
+                raise ValueError(f"Непустые лишние поля в записи {record}")
+            fields = values[:len(HEADERS)] + ("",) * max(0, len(HEADERS) - len(values))
             if not any(fields) or fields in seen:
                 continue
             seen.add(fields)
 
             order_date, client, city, amount, quantity, status, manager, comment = fields
-            if status in {"ОПЛАЧЕН", "Оплчен"}:
-                status = "Оплачен"
-            row = (normalize_date(order_date), client, city, normalize_amount(amount), quantity, status, manager, comment)
+            row = (
+                normalize_date(order_date),
+                normalize_category(client, CLIENTS),
+                normalize_category(city, CITIES),
+                normalize_number(amount),
+                normalize_number(quantity, quantity=True),
+                normalize_category(status, STATUSES),
+                normalize_category(manager, MANAGERS),
+                normalize_category(comment, COMMENTS),
+            )
             if not drop_incomplete or all(row):
                 cleaned.append(row)
 
@@ -65,7 +162,7 @@ def clean_orders(input_path, output_path, *, drop_incomplete=False):
         raise ValueError("Входной и выходной файлы должны различаться")
 
     with open(output_path, "w", encoding="utf-8", newline="") as target:
-        writer = csv.writer(target, delimiter=";")
+        writer = csv.writer(target, delimiter=";", lineterminator="\n", quoting=csv.QUOTE_ALL)
         writer.writerow(HEADERS)
         writer.writerows(cleaned)
 
@@ -74,7 +171,7 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     drop_incomplete = len(args) == 3 and args[2] == "--drop-incomplete"
     if len(args) != 2 and not drop_incomplete:
-        print("Использование: clean_orders.py INPUT.csv OUTPUT.csv [--drop-incomplete]", file=sys.stderr)
+        print("Использование: main.py INPUT.csv OUTPUT.csv [--drop-incomplete]", file=sys.stderr)
         sys.exit(2)
     try:
         clean_orders(*args[:2], drop_incomplete=drop_incomplete)
