@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Очистка CSV произвольной структуры и отдельный профиль для таблиц заказов."""
 from __future__ import annotations
 
 import argparse
@@ -17,9 +16,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import perf_counter
 
-import numpy as np
-import pandas as pd
-
 
 BASE = Path(__file__).resolve().parent
 HOMOGLYPHS = str.maketrans("aeopcyxkmthb", "аеорсухкмтнв")
@@ -36,11 +32,28 @@ NAMED_DATE = re.compile(r"([0-9]{1,2})\s+([а-яё]+)\s+([0-9]{4})")
 NUMBER = re.compile(r"([+-]?)([0-9][0-9., ]*)(?:\s*(?:₽|руб\.?|шт\.?))?")
 DELIMITERS = (";", ",", "\t", "|")
 CYRILLIC_WORD = re.compile(r"[А-Яа-яЁё]+")
+QUOTES = str.maketrans(dict.fromkeys(
+    '"«»“”„‟`´″‶'
+    "\u00ad\u200b\u200c\u200d\u200e\u200f\u2060\ufeff"
+))
+APOSTROPHES = "'’‘‛"
 
 
 def canon_key(value):
     text = unicodedata.normalize("NFKC", value).casefold().replace("ё", "е")
     return " ".join(re.sub(r'["«»“”„‟.]', "", text.translate(HOMOGLYPHS)).split())
+
+
+def sanitize(value):
+    """Убирает кавычки, невидимые символы и лишние пробелы, сообщая вид мусора."""
+    unquoted = value.translate(QUOTES)
+    spaced = " ".join(unquoted.split())
+    return spaced.strip(APOSTROPHES), unquoted != value, spaced != unquoted.strip()
+
+
+def tidy(value):
+    """Убирает кавычки, невидимые символы и лишние пробелы внутри значения."""
+    return sanitize(value)[0]
 
 
 def read_text(source, encoding):
@@ -92,34 +105,53 @@ def detect_delimiter(text):
         if len(header) > 1:
             candidates.append(delimiter)
     if len(candidates) > 1:
-        choices = ", ".join("tab" if candidate == "\t" else repr(candidate) for candidate in candidates)
-        raise ValueError(f"В заголовке несколько возможных разделителей ({choices}). Укажите --delimiter")
+        choices = ", ".join("tab" if candidate == "\t" else repr(candidate)
+                            for candidate in candidates)
+        raise ValueError(
+            f"В заголовке несколько возможных разделителей ({choices}). Укажите --delimiter")
     return candidates[0] if candidates else ","
 
 
-def load(source, encoding=None, delimiter=None):
+def load(source, encoding=None, delimiter=None, stats=None):
+    stats = Counter() if stats is None else stats
     text, encoding = read_text(source, encoding)
     if "\x00" in text:
         raise ValueError("В CSV есть нулевые символы. Проверьте кодировку (--encoding)")
     delimiter = delimiter or detect_delimiter(text)
     reader = csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=True)
-    header = next((row for row in reader if row), None)
-    if header is None:
+    raw_header = next((row for row in reader if row), None)
+    if raw_header is None:
         raise ValueError("В CSV отсутствует заголовок")
-    header = [name.strip() for name in header]
+    header = [tidy(name) for name in raw_header]
+    stats["Заголовки очищены"] += sum(fixed != raw for fixed, raw in zip(header, raw_header))
     named = {name for name in header if name}
     if len(named) != sum(bool(name) for name in header):
         raise ValueError("В CSV есть повторяющиеся названия столбцов")
 
     rows = []
+    spellings = {}
     for row in reader:
         if len(row) > len(header):
-            raise ValueError(
-                f"Строка {reader.line_num}: получено {len(row)} полей при {len(header)} столбцах"
-            )
-        if len(row) < len(header):
+            if any(tidy(cell) for cell in row[len(header):]):
+                raise ValueError(
+                    f"Строка {reader.line_num}: получено {len(row)} полей при {len(header)} столбцах"
+                )
+            stats["Лишние разделители"] += 1
+            row = row[:len(header)]
+        elif len(row) < len(header):
             row.extend([""] * (len(header) - len(row)))
-        rows.append(tuple(map(str.strip, row)))
+        cells = []
+        for index, cell in enumerate(row):
+            details = spellings.get(cell)
+            if details is None:
+                details = spellings[cell] = sanitize(cell)
+            value, quoted, spaced = details
+            if quoted:
+                stats[f"Кавычки · {header[index]}"] += 1
+            if spaced:
+                stats[f"Пробелы · {header[index]}"] += 1
+            cells.append(value)
+        rows.append(tuple(cells))
     return header, rows, encoding, delimiter
 
 
@@ -217,12 +249,12 @@ def canonical_lookups(defaults, aliases, fields, typed):
     return lookups
 
 
-def clean_column(series, name, normalize, lookup, missing, stats, keep_invalid):
+def clean_column(values, name, normalize, lookup, missing, stats, keep_invalid):
     # Normalize each distinct spelling once, weighting audit counts by its frequency.
-    codes, distinct = pd.factorize(series, sort=False)
-    frequencies = np.bincount(codes).tolist()
-    replacements = []
-    for value, count in zip(distinct, frequencies):
+    frequencies = Counter(values)
+    replacements = {}
+    for key, count in frequencies.items():
+        value = key
         if value and value.casefold() in missing:
             stats[f"Пропуски · {name}"] += count
             value = ""
@@ -244,8 +276,8 @@ def clean_column(series, name, normalize, lookup, missing, stats, keep_invalid):
             if value and value.casefold() in missing:
                 stats[f"Пропуски · {name}"] += count
                 value = ""
-        replacements.append(value)
-    return np.asarray(replacements, dtype=object)[codes]
+        replacements[key] = value
+    return [replacements[item] for item in values]
 
 
 def infer_columns(header, rows, configured, missing, parse_date, parse_number):
@@ -265,7 +297,8 @@ def infer_columns(header, rows, configured, missing, parse_date, parse_number):
         values = Counter(row[index] for row in rows)
         values.pop("", None)
         if missing:
-            values = Counter({value: count for value, count in values.items() if value.casefold() not in missing})
+            values = Counter({value: count for value, count in values.items()
+                             if value.casefold() not in missing})
         if not values:
             continue
         total = sum(values.values())
@@ -286,7 +319,8 @@ def infer_columns(header, rows, configured, missing, parse_date, parse_number):
 def process_file(source, *, encoding=None, delimiter=None, profile="auto",
                  dates=(), numbers=(), nulls=(), aliases=None, date_order=None,
                  decimal=None, blank_invalid=False, deduplicate_normalized=False):
-    header, raw_rows, encoding, delimiter = load(source, encoding, delimiter)
+    stats = Counter()
+    header, raw_rows, encoding, delimiter = load(source, encoding, delimiter, stats)
     rules = {}
     if profile == "orders":
         rules = json.loads((BASE / "profiles" / "orders.json").read_text(encoding="utf-8"))
@@ -298,7 +332,7 @@ def process_file(source, *, encoding=None, delimiter=None, profile="auto",
     unnamed_markers = {"", *rules.get("unnamed_markers", ())}
     markers = {"n/a"}
     markers.update(value.strip().casefold() for value in nulls if value.strip())
-    stats = Counter(input=len(raw_rows))
+    stats["input"] = len(raw_rows)
     indices = prepare_columns(header, raw_rows, unnamed_markers, stats)
     fields = [header[index] for index in indices]
     if not fields:
@@ -322,7 +356,8 @@ def process_file(source, *, encoding=None, delimiter=None, profile="auto",
         inferred = inferred_dates | inferred_numbers
         dates |= inferred_dates
         numbers |= inferred_numbers
-    lookups = canonical_lookups(canonical, {} if aliases is None else aliases, fields, dates | numbers)
+    lookups = canonical_lookups(
+        canonical, {} if aliases is None else aliases, fields, dates | numbers)
     columns = []
     for index, name in zip(indices, fields):
         normalize = parse_date if name in dates else parse_number if name in numbers else None
@@ -330,7 +365,7 @@ def process_file(source, *, encoding=None, delimiter=None, profile="auto",
         lookup = lookups.get(name)
         values = [row[index] for row in raw_rows]
         if normalize or lookup:
-            values = clean_column(pd.Series(values, dtype=object), name, normalize, lookup, missing,
+            values = clean_column(values, name, normalize, lookup, missing,
                                   stats, not blank_invalid or name in inferred)
         else:
             cleaned = ["" if value.casefold() in missing else value for value in values]
@@ -366,7 +401,8 @@ def atomic_output(destination, overwrite):
             try:
                 os.link(temporary, destination)
             except FileExistsError:
-                raise ValueError(f"Файл уже существует: {destination}. Укажите --overwrite") from None
+                raise ValueError(
+                    f"Файл уже существует: {destination}. Укажите --overwrite") from None
     finally:
         temporary.unlink(missing_ok=True)
 
@@ -421,17 +457,24 @@ def main():
     parser.add_argument("--encoding", help="Кодировка источника, например cp1251")
     parser.add_argument("--delimiter", choices=[",", ";", "tab", "|"])
     parser.add_argument("--profile", choices=["auto", "generic", "orders"], default="auto")
-    parser.add_argument("--date", action="append", default=[], help="Столбец с датами, можно повторять")
-    parser.add_argument("--number", action="append", default=[], help="Числовой столбец, можно повторять")
-    parser.add_argument("--date-order", choices=["dmy", "mdy"], help="Порядок дня и месяца в датах с / или .")
-    parser.add_argument("--decimal", choices=[".", ","], help="Десятичный разделитель числовых столбцов")
+    parser.add_argument("--date", action="append", default=[],
+                        help="Столбец с датами, можно повторять")
+    parser.add_argument("--number", action="append", default=[],
+                        help="Числовой столбец, можно повторять")
+    parser.add_argument("--date-order", choices=["dmy", "mdy"],
+                        help="Порядок дня и месяца в датах с / или .")
+    parser.add_argument("--decimal", choices=[".", ","],
+                        help="Десятичный разделитель числовых столбцов")
     parser.add_argument("--blank-invalid", action="store_true",
                         help="Очищать нераспознанные значения в явно типизированных столбцах")
     parser.add_argument("--deduplicate-normalized", action="store_true",
                         help="Удалять также совпадения, возникшие при нормализации")
-    parser.add_argument("--overwrite", action="store_true", help="Разрешить перезапись выходных файлов")
-    parser.add_argument("--null", action="append", default=[], help="Маркер пропуска, можно повторять")
-    parser.add_argument("--canonical", type=Path, help="JSON-справочник замен для текстовых столбцов")
+    parser.add_argument("--overwrite", action="store_true",
+                        help="Разрешить перезапись выходных файлов")
+    parser.add_argument("--null", action="append", default=[],
+                        help="Маркер пропуска, можно повторять")
+    parser.add_argument("--canonical", type=Path,
+                        help="JSON-справочник замен для текстовых столбцов")
     parser.add_argument("--log", type=Path, help="Сохранить отчёт об очистке")
     parser.add_argument("--chart", type=Path, help="Сохранить график наблюдений")
     args = parser.parse_args()
@@ -446,7 +489,8 @@ def main():
     for output in outputs:
         if output and output.resolve().is_relative_to((BASE / "dirty_csv").resolve()):
             parser.error("Сохраните результат вне папки dirty_csv/")
-    paths = [path for path in (source, destination, log, args.chart, args.canonical) if path is not None]
+    paths = [path for path in (source, destination, log, args.chart,
+                               args.canonical) if path is not None]
     existing = [path.stat() for path in paths if path.exists()]
     if len({path.resolve() for path in paths}) != len(paths) or len({
         (info.st_dev, info.st_ino) for info in existing
@@ -460,7 +504,8 @@ def main():
                 raise ValueError(f"Путь результата указывает на папку: {output}")
             if not args.overwrite and (output.exists() or output.is_symlink()):
                 raise ValueError(f"Файл уже существует: {output}. Укажите --overwrite")
-        aliases = json.loads(args.canonical.read_text(encoding="utf-8-sig")) if args.canonical else {}
+        aliases = json.loads(args.canonical.read_text(
+            encoding="utf-8-sig")) if args.canonical else {}
         if args.destination is None:
             destination.parent.mkdir(exist_ok=True)
         fields, rows, stats, encoding, delimiter = process_file(
@@ -481,7 +526,11 @@ def main():
             )
             if log:
                 temporary = stack.enter_context(atomic_output(log, args.overwrite))
-                details = [f"Удалено безымянных служебных столбцов: {stats['unnamed_removed']}"]
+                details = [
+                    f"Удалено безымянных служебных столбцов: {stats['unnamed_removed']}",
+                    f"Очищено заголовков: {stats['Заголовки очищены']}",
+                    f"Срезано лишних разделителей: {stats['Лишние разделители']}",
+                ]
                 details.extend(f"{name}: {count}" for name, count in stats.items() if " · " in name)
                 temporary.write_text("\n".join([summary, f"Выход: {destination.name}", *details]) + "\n",
                                      encoding="utf-8")
