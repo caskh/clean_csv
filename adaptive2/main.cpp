@@ -8,6 +8,8 @@
 #include <string_view>
 #include <vector>
 
+namespace {
+
 std::string_view trim(std::string_view value) {
     constexpr std::string_view whitespace = " \t\r\n";
     const auto first = value.find_first_not_of(whitespace);
@@ -17,27 +19,33 @@ std::string_view trim(std::string_view value) {
     return value.substr(first, value.find_last_not_of(whitespace) - first + 1);
 }
 
-int main(int argc, char* argv[]) {
-    const bool drop_incomplete = argc == 4 && std::string_view(argv[3]) == "--drop-incomplete";
-    if (argc != 3 && !drop_incomplete) {
-        std::cerr << "Usage: clean_csv INPUT.csv OUTPUT.csv [--drop-incomplete]\n";
-        return 2;
-    }
-
+template<class PathChar>
+int clean_file(const PathChar* input_name, const PathChar* output_name, bool drop_incomplete, bool verbose) {
     try {
-        if (std::filesystem::exists(argv[2]) && std::filesystem::equivalent(argv[1], argv[2])) {
+        const std::filesystem::path input_path(input_name);
+        const std::filesystem::path output_path(output_name);
+        if (std::filesystem::exists(output_path) && std::filesystem::equivalent(input_path, output_path)) {
             throw std::runtime_error("Input and output must be different files");
         }
 
         csv::CSVFormat format;
         format.delimiter(',').header_row(0).variable_columns(csv::VariableColumnPolicy::KEEP);
-        csv::CSVReader reader(argv[1], format);
+#ifdef _WIN32
+        // The reader's filename overload uses a narrow path. A stream accepts native wide paths.
+        std::ifstream input(input_path, std::ios::binary);
+        if (!input) {
+            throw std::runtime_error("Could not open the input CSV");
+        }
+        csv::CSVReader reader(input, format);
+#else
+        csv::CSVReader reader(input_path.native(), format);
+#endif
         const auto& headers = reader.get_col_names();
         if (headers.empty()) {
             throw std::runtime_error("Input CSV has no header");
         }
 
-        std::ofstream output(argv[2], std::ios::binary);
+        std::ofstream output(output_path, std::ios::binary);
         if (!output) {
             throw std::runtime_error("Could not open the output CSV");
         }
@@ -80,9 +88,39 @@ int main(int argc, char* argv[]) {
         if (!output) {
             throw std::runtime_error("Could not finish writing the output CSV");
         }
-        std::cerr << "Wrote " << written << " data rows and skipped " << skipped << ".\n";
+        if (verbose) {
+            std::cerr << "Wrote " << written << " data rows and skipped " << skipped << ".\n";
+        }
+        return 0;
     } catch (const std::exception& error) {
         std::cerr << "clean_csv: " << error.what() << '\n';
         return 1;
     }
 }
+
+} // namespace
+
+#ifdef CLEAN_CSV_SHARED
+#ifdef _WIN32
+#define CLEAN_CSV_EXPORT __declspec(dllexport)
+#else
+#define CLEAN_CSV_EXPORT __attribute__((visibility("default")))
+#endif
+
+extern "C" CLEAN_CSV_EXPORT int clean_csv_file(
+    const std::filesystem::path::value_type* input,
+    const std::filesystem::path::value_type* output,
+    int drop_incomplete
+) {
+    return clean_file(input, output, drop_incomplete != 0, false);
+}
+#else
+int main(int argc, char* argv[]) {
+    const bool drop_incomplete = argc == 4 && std::string_view(argv[3]) == "--drop-incomplete";
+    if (argc != 3 && !drop_incomplete) {
+        std::cerr << "Usage: clean_csv INPUT.csv OUTPUT.csv [--drop-incomplete]\n";
+        return 2;
+    }
+    return clean_file(argv[1], argv[2], drop_incomplete, true);
+}
+#endif
