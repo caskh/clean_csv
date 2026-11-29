@@ -476,7 +476,6 @@ def main():
     parser.add_argument("--canonical", type=Path,
                         help="JSON-справочник замен для текстовых столбцов")
     parser.add_argument("--log", type=Path, help="Сохранить отчёт об очистке")
-    parser.add_argument("--chart", type=Path, help="Сохранить график наблюдений")
     args = parser.parse_args()
     try:
         source = select_source(args.source, BASE / "dirty_csv")
@@ -485,12 +484,11 @@ def main():
     output_name = re.sub(r"^dirty_", "clean_", source.name, count=1, flags=re.IGNORECASE)
     destination = args.destination or BASE / "clean_csv" / output_name
     log = args.log
-    outputs = tuple(path for path in (destination, log, args.chart) if path is not None)
+    outputs = tuple(path for path in (destination, log) if path is not None)
     for output in outputs:
         if output and output.resolve().is_relative_to((BASE / "dirty_csv").resolve()):
             parser.error("Сохраните результат вне папки dirty_csv/")
-    paths = [path for path in (source, destination, log, args.chart,
-                               args.canonical) if path is not None]
+    paths = [path for path in (source, *outputs, args.canonical) if path is not None]
     existing = [path.stat() for path in paths if path.exists()]
     if len({path.resolve() for path in paths}) != len(paths) or len({
         (info.st_dev, info.st_ino) for info in existing
@@ -534,14 +532,7 @@ def main():
                 details.extend(f"{name}: {count}" for name, count in stats.items() if " · " in name)
                 temporary.write_text("\n".join([summary, f"Выход: {destination.name}", *details]) + "\n",
                                      encoding="utf-8")
-            if args.chart:
-                from csv_insights import save_chart
-
-                temporary = stack.enter_context(atomic_output(args.chart, args.overwrite))
-                save_chart(fields, rows, stats, temporary)
         print(f"{summary} → {destination}")
-    except ImportError as error:
-        parser.exit(1, f"Для графика нужен Matplotlib: {error}\n")
     except (OSError, ValueError, LookupError, csv.Error) as error:
         parser.exit(1, f"Ошибка: {error}\n")
 
