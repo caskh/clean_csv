@@ -322,7 +322,7 @@ void write_clean_rows(std::ostream& output, csv::CSVReader& reader, bool drop_in
     if (orders && std::any_of(headers.begin() + width, headers.end(), [](auto& name) { return !trim(name).empty(); })) {
         throw std::runtime_error("Additional order columns must be unnamed and empty");
     }
-    csv::DelimWriter<std::ostream, Delimiter, '"'> writer(output, !orders);
+    csv::DelimWriter<std::ostream, Delimiter, '"'> writer(output);
     writer.set_auto_flush(false);
 
     std::vector<std::string_view> fields;

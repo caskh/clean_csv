@@ -162,7 +162,7 @@ def clean_orders(input_path, output_path, *, drop_incomplete=False):
         raise ValueError("Входной и выходной файлы должны различаться")
 
     with open(output_path, "w", encoding="utf-8", newline="") as target:
-        writer = csv.writer(target, delimiter=";", lineterminator="\n", quoting=csv.QUOTE_ALL)
+        writer = csv.writer(target, delimiter=";", lineterminator="\n")
         writer.writerow(HEADERS)
         writer.writerows(cleaned)
 
