@@ -47,3 +47,5 @@ cd adaptive2
 ```bash
 cd universal
 ```
+
+## Инсайты

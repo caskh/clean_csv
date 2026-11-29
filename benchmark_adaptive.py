@@ -40,7 +40,7 @@ def compare(expected, actual):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-r", "--runs", type=int, default=5, help="число запусков каждой версии (по умолчанию 5)")
+    parser.add_argument("-r", "--runs", type=int, default=3, help="число запусков каждой версии (по умолчанию 3)")
     parser.add_argument("-a", "--accuracy", type=Path, nargs="?", const=REFERENCE, metavar="ЭТАЛОН",
                         help="сравнить каждый результат с эталонным CSV (по умолчанию adaptive/clean.csv)")
     parser.add_argument("--input", type=Path, default=ROOT / "adaptive/dirty_data_09.csv",

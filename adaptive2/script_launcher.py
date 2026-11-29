@@ -32,5 +32,5 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     drop_incomplete = len(args) == 3 and args[2] == "--drop-incomplete"
     if len(args) != 2 and not drop_incomplete:
-        sys.exit("Usage: clean_csv_native.py INPUT.csv OUTPUT.csv [--drop-incomplete]")
+        sys.exit("Usage: script_launcher.py INPUT.csv OUTPUT.csv [--drop-incomplete]")
     sys.exit(clean_csv(*args[:2], drop_incomplete=drop_incomplete))
